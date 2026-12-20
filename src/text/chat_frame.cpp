@@ -49,6 +49,24 @@ bool is_ascii_whitespace(char ch) noexcept {
     return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
 }
 
+AlternateTagCandidate probe_alternate_tag(std::string_view text, std::string_view wrapper,
+                                          std::string_view invoke_open) {
+    if (wrapper.empty()) return {};
+    const std::size_t offset = text.find(wrapper);
+    if (offset == std::string_view::npos) {
+        return {partial_tag_suffix(text, wrapper) > 0 ? AlternateTagState::partial
+                                                      : AlternateTagState::absent};
+    }
+    const std::size_t end = offset + wrapper.size();
+    const std::string_view after = lstrip_unicode(text.substr(end));
+    if (after.empty() || invoke_open.starts_with(after)) {
+        return {AlternateTagState::partial, offset};
+    }
+    return {after.starts_with(invoke_open) ? AlternateTagState::invocation
+                                           : AlternateTagState::literal,
+            offset};
+}
+
 }  // namespace
 
 void HeaderFramer::on_tool_closed() {
@@ -238,73 +256,40 @@ void TagFramer::trim_think_tool_prefix(std::size_t bytes) {
     }
 }
 
-void TagFramer::route_thinking(std::string_view chunk, const FrameSink& sink, int token_count) {
-    const FormatData& fmt = *fmt_;
-    const TagToolSpec& spec = fmt.dialect.alternate_tag_tools;
-    const std::string_view wrapper = fmt.dialect.alternate_tool_open;
-    if (!sink.has_tools() || !spec.active() || wrapper.empty()) {
-        sink.on_reasoning(chunk);
-        return;
-    }
+void TagFramer::emit_thinking_prefix(std::size_t bytes, const FrameSink& sink) {
+    if (bytes == 0) return;
+    const std::string head = tool_tag_buf_.substr(0, bytes);
+    tool_tag_buf_.erase(0, bytes);
+    trim_think_tool_prefix(bytes);
+    sink.on_reasoning(head);
+}
 
-    tool_tag_buf_.append(chunk);
-    if (!chunk.empty()) think_text_chunks_.push_back(ThinkTextChunk{chunk.size(), token_count});
-    const std::size_t wrapper_at = tool_tag_buf_.find(wrapper);
-    if (wrapper_at == std::string::npos) {
-        const std::size_t safe =
-            tool_tag_buf_.size() - partial_tag_suffix(tool_tag_buf_, wrapper);
-        if (safe > 0) {
-            const std::string head = tool_tag_buf_.substr(0, safe);
-            tool_tag_buf_.erase(0, safe);
-            trim_think_tool_prefix(safe);
-            sink.on_reasoning(head);
-        }
+bool TagFramer::handle_thinking_candidate(const AlternateTagCandidate& candidate,
+                                          const FrameSink& sink, std::string_view wrapper) {
+    if (candidate.state == AlternateTagState::partial) {
         if (tool_tag_buf_.size() > k_max_alternate_think_tool_probe_bytes) {
             flush_think_tool_buf(sink);
         }
-        return;
+        return true;
     }
-    if (wrapper_at > 0) {
-        const std::string head = tool_tag_buf_.substr(0, wrapper_at);
-        tool_tag_buf_.erase(0, wrapper_at);
-        trim_think_tool_prefix(wrapper_at);
-        sink.on_reasoning(head);
-    }
+    if (candidate.state != AlternateTagState::literal) return false;
 
-    const std::string_view after_wrapper =
-        std::string_view(tool_tag_buf_).substr(wrapper.size());
-    const std::string_view after = lstrip_unicode(after_wrapper);
-    if (after.empty() || spec.invoke_open.starts_with(after)) {
-        if (tool_tag_buf_.size() > k_max_alternate_think_tool_probe_bytes) {
-            flush_think_tool_buf(sink);
-        }
-        return;
+    const std::size_t next_wrapper = tool_tag_buf_.find(wrapper, wrapper.size());
+    if (next_wrapper != std::string::npos) {
+        emit_thinking_prefix(next_wrapper, sink);
+        route_thinking({}, sink);
+        return true;
     }
-    if (!after.starts_with(spec.invoke_open)) {
-        const std::size_t next_wrapper = tool_tag_buf_.find(wrapper, wrapper.size());
-        if (next_wrapper != std::string::npos) {
-            const std::string head = tool_tag_buf_.substr(0, next_wrapper);
-            tool_tag_buf_.erase(0, next_wrapper);
-            trim_think_tool_prefix(next_wrapper);
-            sink.on_reasoning(head);
-            route_thinking({}, sink);
-            return;
-        }
-        const std::size_t suffix = partial_tag_suffix(tool_tag_buf_, wrapper);
-        if (suffix > 0) {
-            const std::size_t safe = tool_tag_buf_.size() - suffix;
-            if (safe > 0) {
-                const std::string head = tool_tag_buf_.substr(0, safe);
-                tool_tag_buf_.erase(0, safe);
-                trim_think_tool_prefix(safe);
-                sink.on_reasoning(head);
-            }
-            return;
-        }
-        flush_think_tool_buf(sink);
-        return;
+    const std::size_t safe = tool_tag_buf_.size() - partial_tag_suffix(tool_tag_buf_, wrapper);
+    if (safe < tool_tag_buf_.size()) {
+        emit_thinking_prefix(safe, sink);
+        return true;
     }
+    flush_think_tool_buf(sink);
+    return true;
+}
 
+void TagFramer::begin_thinking_tool(const FrameSink& sink) {
     const std::string body = std::move(tool_tag_buf_);
     tool_tag_buf_.clear();
     int probe_tokens = 0;
@@ -316,6 +301,35 @@ void TagFramer::route_thinking(std::string_view chunk, const FrameSink& sink, in
     body_kind_ = BodyKind::tool;
     sink.on_tool_begin(ToolFraming::inline_xml, {}, true);
     sink.on_tool_chunk(body);
+}
+
+void TagFramer::route_thinking(std::string_view chunk, const FrameSink& sink, int token_count) {
+    const FormatData& fmt = *fmt_;
+    const TagToolSpec& spec = fmt.dialect.alternate_tag_tools;
+    const std::string_view wrapper = fmt.dialect.alternate_tool_open;
+    if (!sink.has_tools() || !spec.active() || wrapper.empty()) {
+        sink.on_reasoning(chunk);
+        return;
+    }
+
+    tool_tag_buf_.append(chunk);
+    if (!chunk.empty()) think_text_chunks_.push_back(ThinkTextChunk{chunk.size(), token_count});
+    const AlternateTagCandidate candidate =
+        probe_alternate_tag(tool_tag_buf_, wrapper, spec.invoke_open);
+    if (candidate.state == AlternateTagState::absent ||
+        (candidate.state == AlternateTagState::partial &&
+         candidate.offset == std::string_view::npos)) {
+        const std::size_t safe =
+            tool_tag_buf_.size() - partial_tag_suffix(tool_tag_buf_, wrapper);
+        emit_thinking_prefix(safe, sink);
+        if (tool_tag_buf_.size() > k_max_alternate_think_tool_probe_bytes) {
+            flush_think_tool_buf(sink);
+        }
+        return;
+    }
+    emit_thinking_prefix(candidate.offset, sink);
+    if (handle_thinking_candidate(candidate, sink, wrapper)) return;
+    begin_thinking_tool(sink);
 }
 
 void TagFramer::close_body(const FrameSink& sink) {
@@ -359,35 +373,48 @@ void TagFramer::route_content(std::string_view chunk, const FrameSink& sink) {
     tool_tag_buf_.append(chunk);
     const std::size_t primary_hit =
         tool_open.empty() ? std::string::npos : tool_tag_buf_.find(tool_open);
-    const std::size_t alternate_hit =
-        alternate_open.empty() ? std::string::npos : tool_tag_buf_.find(alternate_open);
-    const bool alternate_tags = alternate_hit < primary_hit;
+    const AlternateTagCandidate alternate_candidate =
+        probe_alternate_tag(tool_tag_buf_, alternate_open,
+                            fmt.dialect.alternate_tag_tools.invoke_open);
+    const std::size_t alternate_hit = alternate_candidate.offset;
     const std::size_t hit = std::min(primary_hit, alternate_hit);
     if (hit == std::string::npos) {
-        const std::size_t safe = tool_tag_buf_.size() -
-                                 std::max(partial_tag_suffix(tool_tag_buf_, tool_open),
-                                          alternate_open.empty()
-                                              ? std::size_t{0}
-                                              : partial_tag_suffix(tool_tag_buf_, alternate_open));
+        const std::size_t alternate_suffix =
+            alternate_candidate.state == AlternateTagState::partial
+                ? (alternate_hit == std::string_view::npos
+                       ? partial_tag_suffix(tool_tag_buf_, alternate_open)
+                       : 0)
+                : 0;
+        const std::size_t safe =
+            tool_tag_buf_.size() -
+            std::max(partial_tag_suffix(tool_tag_buf_, tool_open), alternate_suffix);
         if (safe == 0) return;
         const std::string head = tool_tag_buf_.substr(0, safe);
         tool_tag_buf_.erase(0, safe);
         sink.on_content(head);
         return;
     }
+    route_content_candidate(sink, tool_open, alternate_open, primary_hit, alternate_candidate,
+                            tool_framing);
+}
+
+void TagFramer::route_content_candidate(const FrameSink& sink, std::string_view tool_open,
+                                        std::string_view alternate_open, std::size_t primary_hit,
+                                        const AlternateTagCandidate& alternate_candidate,
+                                        ToolFraming tool_framing) {
+    const std::size_t alternate_hit = alternate_candidate.offset;
+    const bool alternate_tags = alternate_hit < primary_hit;
+    const std::size_t hit = std::min(primary_hit, alternate_hit);
     const std::string_view matched_open = alternate_tags ? alternate_open : tool_open;
     if (alternate_tags) {
-        const std::string_view after_open =
-            lstrip_unicode(std::string_view(tool_tag_buf_).substr(hit + matched_open.size()));
-        const std::string_view invoke_open = fmt.dialect.alternate_tag_tools.invoke_open;
-        if (after_open.empty() || invoke_open.starts_with(after_open)) {
+        if (alternate_candidate.state == AlternateTagState::partial) {
             if (tool_tag_buf_.size() <= k_max_alternate_think_tool_probe_bytes) return;
             const std::string literal = std::move(tool_tag_buf_);
             tool_tag_buf_.clear();
             sink.on_content(literal);
             return;
         }
-        if (!after_open.starts_with(invoke_open)) {
+        if (alternate_candidate.state == AlternateTagState::literal) {
             const std::size_t literal_end = hit + matched_open.size();
             const std::string literal = tool_tag_buf_.substr(0, literal_end);
             const std::string remainder = tool_tag_buf_.substr(literal_end);

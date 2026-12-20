@@ -43,6 +43,13 @@ struct FrameSink {
 
 static_assert(!std::is_polymorphic_v<FrameSink>);
 
+enum class AlternateTagState : uint8_t { absent, partial, literal, invocation };
+
+struct AlternateTagCandidate {
+    AlternateTagState state = AlternateTagState::absent;
+    std::size_t offset = std::string_view::npos;
+};
+
 class HeaderFramer {
   public:
     explicit HeaderFramer(const FormatData& fmt) noexcept : fmt_(&fmt) {}
@@ -96,8 +103,16 @@ class TagFramer {
     void flush_tool_tag_buf(const FrameSink& sink);
     void flush_think_tool_buf(const FrameSink& sink);
     void trim_think_tool_prefix(std::size_t bytes);
+    void emit_thinking_prefix(std::size_t bytes, const FrameSink& sink);
+    bool handle_thinking_candidate(const AlternateTagCandidate& candidate, const FrameSink& sink,
+                                   std::string_view wrapper);
+    void begin_thinking_tool(const FrameSink& sink);
     void close_body(const FrameSink& sink);
     void route_content(std::string_view chunk, const FrameSink& sink);
+    void route_content_candidate(const FrameSink& sink, std::string_view tool_open,
+                                 std::string_view alternate_open, std::size_t primary_hit,
+                                 const AlternateTagCandidate& alternate_candidate,
+                                 ToolFraming tool_framing);
     void route_thinking(std::string_view chunk, const FrameSink& sink, int token_count = 0);
 
     const FormatData* fmt_ = nullptr;

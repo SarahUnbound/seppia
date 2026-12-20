@@ -945,6 +945,46 @@ void test_qwen_alternate_wrapper(const ChatFormat& qwen) {
         SEPPIA_TEST_EQ(parser.reasoning_tokens(), baseline.reasoning_tokens());
     }
     {
+        const std::string mixed_chunk = "plan\n" + call;
+        nlohmann::json tokenizer_json = nlohmann::json::parse(
+            seppia::test::make_byte_tokenizer_json(seppia::test::k_qwen4_specials));
+        const auto add_token = [&tokenizer_json](int id, std::string content) {
+            tokenizer_json["added_tokens"].push_back(
+                {{"id", id},
+                 {"content", std::move(content)},
+                 {"single_word", false},
+                 {"lstrip", false},
+                 {"rstrip", false},
+                 {"normalized", false},
+                 {"special", false}});
+        };
+        add_token(1024, "plan\n");
+        add_token(1025, "plan\n<function_calls>");
+        const ChatFormat mixed_qwen =
+            ChatFormat::from_parts(Tokenizer::from_json(tokenizer_json.dump()), "", qwen.dialect());
+        StreamOptions opts;
+        opts.tools = qwen_tools();
+        StreamParser parser = mixed_qwen.parser(qwen_prefill(qwen, true), std::move(opts));
+        std::vector<int32_t> ids = mixed_qwen.tokenizer().encode(mixed_chunk + "<|im_end|>", true);
+        bool wrapper_shares_decoder_chunk = false;
+        for (const int32_t id : ids) {
+            const std::string token_text = mixed_qwen.tokenizer().token_bytes(id);
+            const std::size_t wrapper_at = token_text.find("<function_calls>");
+            wrapper_shares_decoder_chunk |= wrapper_at != std::string::npos && wrapper_at > 0;
+            (void)parser.feed(id);
+        }
+        (void)parser.finish();
+        SEPPIA_TEST_CHECK(wrapper_shares_decoder_chunk);
+        StreamParser baseline = mixed_qwen.parser(qwen_prefill(qwen, true));
+        for (const int32_t id : mixed_qwen.tokenizer().encode("plan\n<|im_end|>", true)) {
+            (void)baseline.feed(id);
+        }
+        (void)baseline.finish();
+        SEPPIA_TEST_EQ(parser.result().tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(parser.result().reasoning_content, "plan");
+        SEPPIA_TEST_EQ(parser.reasoning_tokens(), baseline.reasoning_tokens());
+    }
+    {
         StreamOptions opts;
         opts.tools = qwen_tools();
         StreamParser parser = qwen.parser(qwen_prefill(qwen, true), std::move(opts));
@@ -969,6 +1009,18 @@ void test_qwen_alternate_wrapper(const ChatFormat& qwen) {
         SEPPIA_TEST_CHECK(result.tool_calls.empty());
         SEPPIA_TEST_EQ(result.reasoning_content,
                        "plan first\n<function_calls> are literal");
+    }
+    {
+        StreamOptions opts;
+        opts.tools = qwen_tools();
+        const std::string malformed = "plan\n<function_calls><invoke";
+        StreamParser parser = qwen.parser(qwen_prefill(qwen, true), std::move(opts));
+        for (const int32_t id : special_ids(qwen, malformed + "<|im_end|>")) {
+            (void)parser.feed(id);
+        }
+        (void)parser.finish();
+        SEPPIA_TEST_CHECK(parser.result().tool_calls.empty());
+        SEPPIA_TEST_EQ(parser.result().reasoning_content, malformed);
     }
     {
         StreamOptions opts;
