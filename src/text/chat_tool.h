@@ -114,7 +114,8 @@ class TagToolParser {
                 (value_is_string_ || value_json_str_.is_in_string));
     }
     bool in_primary_parameter_string(std::string_view primary_open_tag) const noexcept {
-        return phase_ == Phase::value && open_tag_ == primary_open_tag && value_is_string_;
+        return phase_ == Phase::value && open_tag_ == primary_open_tag &&
+               (value_is_string_ || (value_kind_ == ValueKind::quoted && value_json_str_.is_in_string));
     }
 
   private:
@@ -142,6 +143,9 @@ class TagToolParser {
     std::size_t scanned_bytes_ = 0;
     JsonStringTracker raw_json_str_{};
     JsonStringTracker value_json_str_{};
+    enum class ValueKind : uint8_t { unknown, plain, quoted, container };
+    ValueKind value_kind_ = ValueKind::unknown;
+    void track_value(std::string_view chunk) noexcept;
     bool is_raw_json_ = false;
     bool value_is_string_ = false;
     bool has_any_invoke_ = false;

@@ -84,7 +84,7 @@ class TagFramer {
     void flush(const FrameSink& sink);
     void on_tool_closed();
     std::size_t pending_bytes() const noexcept {
-        return tool_tag_buf_.size() + think_tool_buf_.text.size();
+        return think_tool_buf_.text.size();
     }
 
   private:
@@ -104,7 +104,12 @@ class TagFramer {
 
         void append(std::string_view chunk, int token_count) {
             text.append(chunk);
-            if (!chunk.empty()) chunks.push_back(Chunk{chunk.size(), token_count});
+            if (chunk.empty()) return;
+            if (token_count == 0 && chunks.empty()) return;
+            if (chunks.empty() && text.size() > chunk.size()) {
+                chunks.push_back(Chunk{text.size() - chunk.size(), 0});
+            }
+            chunks.push_back(Chunk{chunk.size(), token_count});
         }
 
         void trim_prefix(std::size_t bytes) {
@@ -138,13 +143,12 @@ class TagFramer {
 
     void release_probe(const FrameSink& sink);
     void flush_tool_tag_buf(const FrameSink& sink);
-    void flush_think_tool_buf(const FrameSink& sink);
     void emit_thinking_prefix(std::size_t bytes, const FrameSink& sink);
     bool handle_thinking_candidate(const AlternateTagCandidate& candidate, const FrameSink& sink,
                                    std::string_view wrapper);
     void begin_thinking_tool(const FrameSink& sink);
     void close_body(const FrameSink& sink);
-    void route_content(std::string_view chunk, const FrameSink& sink);
+    void route_content(std::string_view chunk, const FrameSink& sink, int token_count = 0);
     void route_content_candidate(const FrameSink& sink, std::string_view tool_open,
                                  std::string_view alternate_open, std::size_t primary_hit,
                                  const AlternateTagCandidate& alternate_candidate,
@@ -153,7 +157,6 @@ class TagFramer {
 
     const FormatData* fmt_ = nullptr;
     BodyKind body_kind_ = BodyKind::content;
-    std::string tool_tag_buf_;
     ThinkToolBuffer think_tool_buf_;
     int pending_think_decoder_tokens_ = 0;
     std::optional<ThinkToolProbe> probe_;

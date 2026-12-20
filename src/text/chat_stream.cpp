@@ -320,6 +320,8 @@ struct StreamDriver {
     std::deque<std::string> pending_text;
     struct BoundaryProbe {
         static constexpr std::size_t k_xml_limit = 4096;
+        static constexpr std::size_t k_max_json_tokens = 8192;
+        static constexpr std::size_t k_max_text_header_tokens = 1u << 20;
         std::vector<int32_t> ids;
         std::string invocation;
         std::optional<JsonStringTracker> quoted;
@@ -388,7 +390,33 @@ struct StreamDriver {
         }
     }
 
+    bool has_text_header() const {
+        std::size_t start = probe.ids.front() == fmt->turn_close_id ? 1 : 0;
+        if (start < probe.ids.size() && probe.ids[start] == fmt->turn_open_id) ++start;
+        if (fmt->framing() == ChatFraming::structured_header) {
+            return start < probe.ids.size() && probe.ids[start] == fmt->text_channel_id;
+        }
+        if (fmt->framing() != ChatFraming::recipient_header) return false;
+        const auto& d = fmt->dialect;
+        std::string header(lstrip_unicode(d.recipient_prefix));
+        header.append(d.text_channel).append(d.message_sep);
+        std::string candidate;
+        for (; start < probe.ids.size() && candidate.size() < k_max_recipient_header_bytes; ++start) {
+            candidate.append(fmt->tokenizer.token_bytes_view(probe.ids[start]));
+            const auto prefix = lstrip_unicode(candidate);
+            if (prefix.starts_with(header)) return true;
+            if (!header.starts_with(prefix)) return false;
+        }
+        return false;
+    }
+
     void probe_json_boundary(int32_t token, std::vector<Delta>& out) {
+        if (probe.ids.size() == 1 && fmt->framing() == ChatFraming::structured_header &&
+            probe.ids.front() == fmt->turn_close_id && !is_turn_boundary(token) &&
+            !fmt->content_kind.contains(token)) {
+            resolve_boundary(false, out);
+            return route_token(token, out);
+        }
         probe.ids.push_back(token);
         for (const char ch : fmt->tokenizer.token_bytes_view(token)) {
             if (probe.quoted->is_in_string) {
@@ -397,6 +425,10 @@ struct StreamDriver {
                 resolve_boundary(ch != ',' && ch != '}' && ch != ']' && ch != ':', out);
                 return;
             }
+        }
+        if ((probe.ids.size() == BoundaryProbe::k_max_json_tokens && !has_text_header()) ||
+            probe.ids.size() >= BoundaryProbe::k_max_text_header_tokens) {
+            resolve_boundary(false, out);
         }
     }
 

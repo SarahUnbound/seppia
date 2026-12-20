@@ -175,7 +175,7 @@ void HeaderFramer::flush(const FrameSink& sink) { close_body(sink); }
 
 void TagFramer::on_tool_closed() {
     body_kind_ = BodyKind::content;
-    tool_tag_buf_.clear();
+    think_tool_buf_.clear();
 }
 
 void TagFramer::release_probe(const FrameSink& sink) {
@@ -233,17 +233,11 @@ bool TagFramer::probe_token(int32_t token, const FrameSink& sink) {
 }
 
 void TagFramer::flush_tool_tag_buf(const FrameSink& sink) {
-    if (tool_tag_buf_.empty()) return;
-    const std::string held = std::move(tool_tag_buf_);
-    tool_tag_buf_.clear();
-    sink.on_content(held);
-}
-
-void TagFramer::flush_think_tool_buf(const FrameSink& sink) {
     if (think_tool_buf_.text.empty()) return;
     const std::string held = std::move(think_tool_buf_.text);
     think_tool_buf_.clear();
-    sink.on_reasoning(held);
+    if (body_kind_ == BodyKind::thinking) sink.on_reasoning(held);
+    else sink.on_content(held);
 }
 
 void TagFramer::emit_thinking_prefix(std::size_t bytes, const FrameSink& sink) {
@@ -258,7 +252,7 @@ bool TagFramer::handle_thinking_candidate(const AlternateTagCandidate& candidate
                                           const FrameSink& sink, std::string_view wrapper) {
     if (candidate.state == AlternateTagState::partial) {
         if (think_tool_buf_.text.size() > k_max_alternate_think_tool_probe_bytes) {
-            flush_think_tool_buf(sink);
+            flush_tool_tag_buf(sink);
         }
         return true;
     }
@@ -276,7 +270,7 @@ bool TagFramer::handle_thinking_candidate(const AlternateTagCandidate& candidate
         emit_thinking_prefix(safe, sink);
         return true;
     }
-    flush_think_tool_buf(sink);
+    flush_tool_tag_buf(sink);
     return true;
 }
 
@@ -312,7 +306,7 @@ void TagFramer::route_thinking(std::string_view chunk, const FrameSink& sink, in
             partial_tag_suffix(think_tool_buf_.text, wrapper);
         emit_thinking_prefix(safe, sink);
         if (think_tool_buf_.text.size() > k_max_alternate_think_tool_probe_bytes) {
-            flush_think_tool_buf(sink);
+            flush_tool_tag_buf(sink);
         }
         return;
     }
@@ -333,20 +327,17 @@ void TagFramer::close_body(const FrameSink& sink) {
     }
     pending_think_decoder_tokens_ = 0;
     if (sink.is_stopped()) return;
-    if (body_kind_ == BodyKind::content) {
+    if (body_kind_ != BodyKind::tool) {
         flush_tool_tag_buf(sink);
         if (sink.is_stopped()) return;
-    } else if (body_kind_ == BodyKind::thinking) {
-        flush_think_tool_buf(sink);
-        if (sink.is_stopped()) return;
-    } else if (body_kind_ == BodyKind::tool) {
+    } else {
         sink.on_tool_end();
     }
     sink.on_body_end();
     body_kind_ = BodyKind::content;
 }
 
-void TagFramer::route_content(std::string_view chunk, const FrameSink& sink) {
+void TagFramer::route_content(std::string_view chunk, const FrameSink& sink, int token_count) {
     const FormatData& fmt = *fmt_;
     const ToolFraming tool_framing = fmt.effective_tool_framing();
     const std::string_view tool_open = fmt.tool_open_tag();
@@ -359,26 +350,24 @@ void TagFramer::route_content(std::string_view chunk, const FrameSink& sink) {
         sink.on_content(chunk);
         return;
     }
-    tool_tag_buf_.append(chunk);
+    think_tool_buf_.append(chunk, token_count);
+    auto& text = think_tool_buf_.text;
     const std::size_t primary_hit =
-        tool_open.empty() ? std::string::npos : tool_tag_buf_.find(tool_open);
+        tool_open.empty() ? std::string::npos : text.find(tool_open);
     const AlternateTagCandidate alternate_candidate =
-        probe_alternate_tag(tool_tag_buf_, alternate_open, fmt.dialect.alternate_tag_tools);
+        probe_alternate_tag(text, alternate_open, fmt.dialect.alternate_tag_tools);
     const std::size_t alternate_hit = alternate_candidate.offset;
     const std::size_t hit = std::min(primary_hit, alternate_hit);
     if (hit == std::string::npos) {
-        const std::size_t alternate_suffix =
-            alternate_candidate.state == AlternateTagState::partial
-                ? (alternate_hit == std::string_view::npos
-                       ? partial_tag_suffix(tool_tag_buf_, alternate_open)
-                       : 0)
-                : 0;
+        const std::size_t alternate_suffix = alternate_candidate.state == AlternateTagState::partial
+                                                 ? partial_tag_suffix(text, alternate_open)
+                                                 : 0;
         const std::size_t safe =
-            tool_tag_buf_.size() -
-            std::max(partial_tag_suffix(tool_tag_buf_, tool_open), alternate_suffix);
+            text.size() - std::max(partial_tag_suffix(text, tool_open), alternate_suffix);
         if (safe == 0) return;
-        const std::string head = tool_tag_buf_.substr(0, safe);
-        tool_tag_buf_.erase(0, safe);
+        const std::string head = text.substr(0, safe);
+        text.erase(0, safe);
+        think_tool_buf_.trim_prefix(safe);
         sink.on_content(head);
         return;
     }
@@ -394,27 +383,35 @@ void TagFramer::route_content_candidate(const FrameSink& sink, std::string_view 
     const bool alternate_tags = alternate_hit < primary_hit;
     const std::size_t hit = std::min(primary_hit, alternate_hit);
     const std::string_view matched_open = alternate_tags ? alternate_open : tool_open;
+    auto& text = think_tool_buf_.text;
     if (alternate_tags) {
         if (alternate_candidate.state == AlternateTagState::partial) {
-            if (tool_tag_buf_.size() <= k_max_alternate_think_tool_probe_bytes) return;
-            const std::string literal = std::move(tool_tag_buf_);
-            tool_tag_buf_.clear();
-            sink.on_content(literal);
+            if (hit != 0) {
+                const std::string head = text.substr(0, hit);
+                text.erase(0, hit);
+                think_tool_buf_.trim_prefix(hit);
+                sink.on_content(head);
+            }
+            if (text.size() <= k_max_alternate_think_tool_probe_bytes || sink.is_stopped()) return;
+            flush_tool_tag_buf(sink);
             return;
         }
         if (alternate_candidate.state == AlternateTagState::literal) {
             const std::size_t literal_end = hit + matched_open.size();
-            const std::string literal = tool_tag_buf_.substr(0, literal_end);
-            const std::string remainder = tool_tag_buf_.substr(literal_end);
-            tool_tag_buf_.clear();
+            const std::string literal = text.substr(0, literal_end);
+            text.erase(0, literal_end);
+            think_tool_buf_.trim_prefix(literal_end);
             sink.on_content(literal);
-            if (!remainder.empty() && !sink.is_stopped()) route_content(remainder, sink);
+            if (!text.empty() && !sink.is_stopped()) route_content({}, sink);
             return;
         }
     }
-    const std::string head = tool_tag_buf_.substr(0, hit);
-    const std::string rest = tool_tag_buf_.substr(hit + matched_open.size());
-    tool_tag_buf_.clear();
+    const std::string head = text.substr(0, hit);
+    const std::string rest = text.substr(hit + matched_open.size());
+    think_tool_buf_.trim_prefix(hit);
+    const int tool_tokens = think_tool_buf_.token_count();
+    think_tool_buf_.clear();
+    if (tool_tokens != 0) sink.adjust_reasoning_tokens(-tool_tokens);
     if (!head.empty()) sink.on_content(head);
     if (sink.is_stopped()) return;
     sink.on_body_end();
@@ -485,18 +482,20 @@ void TagFramer::feed_token(int32_t token, const FrameSink& sink) {
         if (fmt.turn_close_id >= 0 && token == fmt.turn_close_id) close_body(sink);
         return;
     }
-    if (body_kind_ == BodyKind::thinking || sink.is_in_think_tag()) {
-        sink.adjust_reasoning_tokens(1);
-    }
+    const bool reasoning = body_kind_ == BodyKind::thinking || sink.is_in_think_tag();
+    if (reasoning) sink.adjust_reasoning_tokens(1);
     const std::string decoded = sink.detok_push(token);
     if (!decoded.empty()) {
         if (body_kind_ == BodyKind::thinking) {
             route_thinking(decoded, sink, pending_think_decoder_tokens_ + 1);
             pending_think_decoder_tokens_ = 0;
+        } else if (body_kind_ == BodyKind::content && reasoning) {
+            route_content(decoded, sink, pending_think_decoder_tokens_ + 1);
+            pending_think_decoder_tokens_ = 0;
         } else {
             feed(decoded, sink);
         }
-    } else if (body_kind_ == BodyKind::thinking) {
+    } else if (reasoning) {
         ++pending_think_decoder_tokens_;
     }
 }

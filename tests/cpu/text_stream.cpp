@@ -303,27 +303,31 @@ void test_long_stream_stability(const ChatFormat& fmt) {
         deltas.clear();
         tp.feed(id, deltas);
     }
-    std::size_t arg_bytes = 0;
-    for (int i = 0; i < 50000; ++i) {
-        deltas.clear();
-        tp.feed('x', deltas);
-        for (const auto& d : deltas) {
-            if (d.tool_call) arg_bytes += d.tool_call->arguments.size();
-        }
-    }
-    for (const int32_t id : raw_bytes_to_ids(R"("}})")) {
+    std::string streamed_args;
+    const auto feed_arg = [&](int32_t id) {
         deltas.clear();
         tp.feed(id, deltas);
         for (const auto& d : deltas) {
-            if (d.tool_call) arg_bytes += d.tool_call->arguments.size();
+            if (d.tool_call) streamed_args += d.tool_call->arguments;
         }
-    }
+    };
+    feed_arg(id_of(k_end_message));
+    for (int i = 0; i < 100; ++i) feed_arg('a');
+    SEPPIA_TEST_CHECK(streamed_args.find(std::string(k_end_message) + "aaa") != std::string::npos);
+    feed_arg(id_of(k_end_message));
+    feed_arg(id_of(k_message_model));
+    feed_arg(id_of(k_content_invoke_tool_json));
+    for (int i = 0; i < 50000; ++i) feed_arg('x');
+    SEPPIA_TEST_CHECK(streamed_args.size() >= 40000);
+    for (const int32_t id : raw_bytes_to_ids(R"("}})")) feed_arg(id);
     deltas.clear();
     tp.feed(id_of(k_end_message), deltas);
     tp.feed(id_of(k_end_sampling), deltas);
     tp.finish(deltas);
     SEPPIA_TEST_EQ(*tp.finish_reason(), "tool_calls");
-    SEPPIA_TEST_CHECK(arg_bytes >= 50000);
+    const std::string header = std::string(k_end_message) + std::string(k_message_model) +
+                               std::string(k_content_invoke_tool_json);
+    SEPPIA_TEST_CHECK(streamed_args.find(header + std::string(50000, 'x')) != std::string::npos);
 }
 
 using OJson = nlohmann::ordered_json;
@@ -770,7 +774,7 @@ void test_tool_string_does_not_swallow_turn_boundary() {
         nlohmann::ordered_json::parse(channel_switch.result().tool_calls[0].arguments).at("content"),
         "unfinished");
 
-    const std::string next_message(5000, 'x');
+    const std::string next_message(9000, 'x');
     for (const bool complete : {false, true}) {
         StreamOptions nested;
         nested.tools = tools;
@@ -1019,12 +1023,33 @@ void test_primary_tool_recovery_from_unfinished_string(const ChatFormat& qwen) {
     SEPPIA_TEST_EQ(result.tool_calls[0].arguments, R"({"filePath":"/a<tool_call>"})");
     SEPPIA_TEST_EQ(result.tool_calls[1].name, "bash");
     SEPPIA_TEST_EQ(result.tool_calls[1].arguments, R"({"command":"pwd"})");
+
+    for (const std::string path : {"/tmp/a\"b", "\"unfinished"}) {
+        const auto untyped = run_qwen(
+            qwen, special_ids(qwen, "<tool_call><function=read><parameter=filePath>" + path +
+                                    "<tool_call><function=bash><parameter=command>pwd</parameter>"
+                                    "</function></tool_call><|im_end|>"), false);
+        SEPPIA_TEST_EQ(untyped.result.tool_calls.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(OJson::parse(untyped.result.tool_calls[0].arguments).at("filePath"), path);
+        SEPPIA_TEST_EQ(untyped.result.tool_calls[1].name, "bash");
+    }
 }
 
 void test_qwen_alternate_wrapper(const ChatFormat& qwen) {
     const std::string call =
         "<function_calls><invoke name=\"read\"><parameter name=\"filePath\">"
         "/src/a.cpp</parameter></invoke></function_calls>";
+    {
+        StreamOptions opts;
+        opts.tools = qwen_tools();
+        opts.parse_think_tags = true;
+        const std::string prefix = "<think>plan\n";
+        const auto baseline = run_qwen(qwen, literal_ids(qwen, prefix), false, opts);
+        const auto run = run_qwen(qwen, literal_ids(qwen, prefix + call), false, opts);
+        SEPPIA_TEST_EQ(run.result.reasoning_content, "plan");
+        SEPPIA_TEST_EQ(run.result.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(run.result.reasoning_tokens, baseline.result.reasoning_tokens);
+    }
     for (const char* literal : {"see <function_calls> are literal",
                                 "<function_calls><invoke name=\"\">note</invoke></function_calls>",
                                 "<function_calls><invoke name=\"  \">note</invoke></function_calls>"}) {

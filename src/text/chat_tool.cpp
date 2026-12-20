@@ -403,6 +403,7 @@ void TagToolParser::reset() {
     scanned_bytes_ = 0;
     raw_json_str_.reset();
     value_json_str_.reset();
+    value_kind_ = ValueKind::unknown;
     is_raw_json_ = false;
     value_is_string_ = false;
     has_any_invoke_ = false;
@@ -415,10 +416,23 @@ void TagToolParser::reset() {
     pending_remainder_.clear();
 }
 
-ToolParseResult TagToolParser::feed(std::string_view chunk, const ToolSink& sink) {
-    if (phase_ == Phase::value) {
-        for (const char ch : chunk) value_json_str_.feed(ch);
+void TagToolParser::track_value(std::string_view chunk) noexcept {
+    if (value_is_string_ || value_kind_ == ValueKind::plain) return;
+    if (value_kind_ == ValueKind::unknown) {
+        chunk = parse::trim_ascii(chunk);
+        if (chunk.empty()) return;
+        if (chunk.front() == '{' || chunk.front() == '[') value_kind_ = ValueKind::container;
+        else if (chunk.front() == '"') value_kind_ = ValueKind::quoted;
+        else {
+            value_kind_ = ValueKind::plain;
+            return;
+        }
     }
+    value_json_str_.feed(chunk);
+}
+
+ToolParseResult TagToolParser::feed(std::string_view chunk, const ToolSink& sink) {
+    if (phase_ == Phase::value) track_value(chunk);
     buf_.append(chunk);
     while (true) {
         StepOutcome outcome = StepOutcome::need_more;
@@ -625,7 +639,8 @@ TagToolParser::StepOutcome TagToolParser::step_invoke(const ToolSink& sink) {
         buf_.erase(0, close_pos + tag_spec_.param_name_close.size());
         phase_ = Phase::value;
         value_json_str_.reset();
-        for (const char ch : buf_) value_json_str_.feed(ch);
+        value_kind_ = ValueKind::unknown;
+        track_value(buf_);
         scanned_bytes_ = 0;
         is_streaming_string_ = false;
         has_checked_leading_nl_ = false;
