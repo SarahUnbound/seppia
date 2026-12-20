@@ -111,6 +111,9 @@ struct ChatDialect {
     std::string_view structured_output_header{};
     bool allow_bare_recipient_switch = false;
     bool inject_json_schema_in_system = false;
+    std::string_view alternate_tool_open{};
+    std::string_view alternate_tool_close{};
+    TagToolSpec alternate_tag_tools{};
 };
 
 static_assert(std::is_trivially_copyable_v<ChatDialect>);

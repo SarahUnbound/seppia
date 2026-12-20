@@ -253,6 +253,18 @@ const text::ChatDialect& chat_dialect() noexcept {
             .param_string_false_attr = {},
         },
         .tool_framing = text::ToolFraming::inline_xml,
+        .alternate_tool_open = "<function_calls>",
+        .alternate_tool_close = "</function_calls>",
+        .alternate_tag_tools = {
+            .invoke_open = "<invoke name=\"",
+            .invoke_name_close = "\">",
+            .invoke_close = "</invoke>",
+            .param_open = "<parameter name=\"",
+            .param_name_close = "\">",
+            .param_close = "</parameter>",
+            .param_string_true_attr = {},
+            .param_string_false_attr = {},
+        },
     };
     return k_dialect;
 }

@@ -155,8 +155,18 @@ void TagFramer::on_tool_closed() {
 void TagFramer::release_probe(const FrameSink& sink) {
     if (!probe_.has_value()) return;
     const std::string held = std::move(probe_->held);
+    const std::size_t open_tag_bytes = probe_->open_tag_bytes;
+    const int probed_tokens = probe_->probed_tokens;
     probe_.reset();
-    if (!held.empty()) feed(held, sink);
+    if (body_kind_ != BodyKind::thinking || open_tag_bytes > held.size()) {
+        if (!held.empty()) feed(held, sink);
+        return;
+    }
+    route_thinking(std::string_view(held).substr(0, open_tag_bytes), sink, 1);
+    if (open_tag_bytes < held.size()) {
+        route_thinking(std::string_view(held).substr(open_tag_bytes), sink,
+                       std::max(0, probed_tokens - 1));
+    }
 }
 
 bool TagFramer::probe_token(int32_t token, const FrameSink& sink) {
@@ -203,15 +213,128 @@ void TagFramer::flush_tool_tag_buf(const FrameSink& sink) {
     sink.on_content(held);
 }
 
+void TagFramer::flush_think_tool_buf(const FrameSink& sink) {
+    if (tool_tag_buf_.empty()) {
+        think_text_chunks_.clear();
+        return;
+    }
+    const std::string held = std::move(tool_tag_buf_);
+    tool_tag_buf_.clear();
+    think_text_chunks_.clear();
+    sink.on_reasoning(held);
+}
+
+void TagFramer::trim_think_tool_prefix(std::size_t bytes) {
+    while (bytes > 0 && !think_text_chunks_.empty()) {
+        ThinkTextChunk& chunk = think_text_chunks_.front();
+        if (bytes >= chunk.bytes) {
+            bytes -= chunk.bytes;
+            think_text_chunks_.erase(think_text_chunks_.begin());
+            continue;
+        }
+        chunk.bytes -= bytes;
+        chunk.tokens = 0;
+        bytes = 0;
+    }
+}
+
+void TagFramer::route_thinking(std::string_view chunk, const FrameSink& sink, int token_count) {
+    const FormatData& fmt = *fmt_;
+    const TagToolSpec& spec = fmt.dialect.alternate_tag_tools;
+    const std::string_view wrapper = fmt.dialect.alternate_tool_open;
+    if (!sink.has_tools() || !spec.active() || wrapper.empty()) {
+        sink.on_reasoning(chunk);
+        return;
+    }
+
+    tool_tag_buf_.append(chunk);
+    if (!chunk.empty()) think_text_chunks_.push_back(ThinkTextChunk{chunk.size(), token_count});
+    const std::size_t wrapper_at = tool_tag_buf_.find(wrapper);
+    if (wrapper_at == std::string::npos) {
+        const std::size_t safe =
+            tool_tag_buf_.size() - partial_tag_suffix(tool_tag_buf_, wrapper);
+        if (safe > 0) {
+            const std::string head = tool_tag_buf_.substr(0, safe);
+            tool_tag_buf_.erase(0, safe);
+            trim_think_tool_prefix(safe);
+            sink.on_reasoning(head);
+        }
+        if (tool_tag_buf_.size() > k_max_alternate_think_tool_probe_bytes) {
+            flush_think_tool_buf(sink);
+        }
+        return;
+    }
+    if (wrapper_at > 0) {
+        const std::string head = tool_tag_buf_.substr(0, wrapper_at);
+        tool_tag_buf_.erase(0, wrapper_at);
+        trim_think_tool_prefix(wrapper_at);
+        sink.on_reasoning(head);
+    }
+
+    const std::string_view after_wrapper =
+        std::string_view(tool_tag_buf_).substr(wrapper.size());
+    const std::string_view after = lstrip_unicode(after_wrapper);
+    if (after.empty() || spec.invoke_open.starts_with(after)) {
+        if (tool_tag_buf_.size() > k_max_alternate_think_tool_probe_bytes) {
+            flush_think_tool_buf(sink);
+        }
+        return;
+    }
+    if (!after.starts_with(spec.invoke_open)) {
+        const std::size_t next_wrapper = tool_tag_buf_.find(wrapper, wrapper.size());
+        if (next_wrapper != std::string::npos) {
+            const std::string head = tool_tag_buf_.substr(0, next_wrapper);
+            tool_tag_buf_.erase(0, next_wrapper);
+            trim_think_tool_prefix(next_wrapper);
+            sink.on_reasoning(head);
+            route_thinking({}, sink);
+            return;
+        }
+        const std::size_t suffix = partial_tag_suffix(tool_tag_buf_, wrapper);
+        if (suffix > 0) {
+            const std::size_t safe = tool_tag_buf_.size() - suffix;
+            if (safe > 0) {
+                const std::string head = tool_tag_buf_.substr(0, safe);
+                tool_tag_buf_.erase(0, safe);
+                trim_think_tool_prefix(safe);
+                sink.on_reasoning(head);
+            }
+            return;
+        }
+        flush_think_tool_buf(sink);
+        return;
+    }
+
+    const std::string body = std::move(tool_tag_buf_);
+    tool_tag_buf_.clear();
+    int probe_tokens = 0;
+    for (const ThinkTextChunk& held : think_text_chunks_) probe_tokens += held.tokens;
+    think_text_chunks_.clear();
+    if (probe_tokens != 0) sink.adjust_reasoning_tokens(-probe_tokens);
+    sink.on_body_end();
+    if (sink.is_stopped()) return;
+    body_kind_ = BodyKind::tool;
+    sink.on_tool_begin(ToolFraming::inline_xml, {}, true);
+    sink.on_tool_chunk(body);
+}
+
 void TagFramer::close_body(const FrameSink& sink) {
     const std::string tail = sink.detok_flush();
     if (!tail.empty()) {
-        feed(tail, sink);
+        if (body_kind_ == BodyKind::thinking) {
+            route_thinking(tail, sink, pending_think_decoder_tokens_);
+        } else {
+            feed(tail, sink);
+        }
         sink.drain_pending_text();
     }
+    pending_think_decoder_tokens_ = 0;
     if (sink.is_stopped()) return;
     if (body_kind_ == BodyKind::content) {
         flush_tool_tag_buf(sink);
+        if (sink.is_stopped()) return;
+    } else if (body_kind_ == BodyKind::thinking) {
+        flush_think_tool_buf(sink);
         if (sink.is_stopped()) return;
     } else if (body_kind_ == BodyKind::tool) {
         sink.on_tool_end();
@@ -223,31 +346,66 @@ void TagFramer::close_body(const FrameSink& sink) {
 void TagFramer::route_content(std::string_view chunk, const FrameSink& sink) {
     const FormatData& fmt = *fmt_;
     const ToolFraming tool_framing = fmt.effective_tool_framing();
-    if (tool_framing == ToolFraming::control_token_json || fmt.dialect.tool_open.empty()) {
+    const std::string_view tool_open = fmt.tool_open_tag();
+    const std::string_view alternate_open =
+        sink.has_tools() && fmt.dialect.alternate_tag_tools.active()
+            ? fmt.dialect.alternate_tool_open
+            : std::string_view{};
+    if (tool_framing == ToolFraming::control_token_json ||
+        (tool_open.empty() && alternate_open.empty())) {
         sink.on_content(chunk);
         return;
     }
-    const std::string_view tool_open = fmt.tool_open_tag();
     tool_tag_buf_.append(chunk);
-    const std::size_t hit = tool_tag_buf_.find(tool_open);
+    const std::size_t primary_hit =
+        tool_open.empty() ? std::string::npos : tool_tag_buf_.find(tool_open);
+    const std::size_t alternate_hit =
+        alternate_open.empty() ? std::string::npos : tool_tag_buf_.find(alternate_open);
+    const bool alternate_tags = alternate_hit < primary_hit;
+    const std::size_t hit = std::min(primary_hit, alternate_hit);
     if (hit == std::string::npos) {
-        const std::size_t safe =
-            tool_tag_buf_.size() - partial_tag_suffix(tool_tag_buf_, tool_open);
+        const std::size_t safe = tool_tag_buf_.size() -
+                                 std::max(partial_tag_suffix(tool_tag_buf_, tool_open),
+                                          alternate_open.empty()
+                                              ? std::size_t{0}
+                                              : partial_tag_suffix(tool_tag_buf_, alternate_open));
         if (safe == 0) return;
         const std::string head = tool_tag_buf_.substr(0, safe);
         tool_tag_buf_.erase(0, safe);
         sink.on_content(head);
         return;
     }
+    const std::string_view matched_open = alternate_tags ? alternate_open : tool_open;
+    if (alternate_tags) {
+        const std::string_view after_open =
+            lstrip_unicode(std::string_view(tool_tag_buf_).substr(hit + matched_open.size()));
+        const std::string_view invoke_open = fmt.dialect.alternate_tag_tools.invoke_open;
+        if (after_open.empty() || invoke_open.starts_with(after_open)) {
+            if (tool_tag_buf_.size() <= k_max_alternate_think_tool_probe_bytes) return;
+            const std::string literal = std::move(tool_tag_buf_);
+            tool_tag_buf_.clear();
+            sink.on_content(literal);
+            return;
+        }
+        if (!after_open.starts_with(invoke_open)) {
+            const std::size_t literal_end = hit + matched_open.size();
+            const std::string literal = tool_tag_buf_.substr(0, literal_end);
+            const std::string remainder = tool_tag_buf_.substr(literal_end);
+            tool_tag_buf_.clear();
+            sink.on_content(literal);
+            if (!remainder.empty() && !sink.is_stopped()) route_content(remainder, sink);
+            return;
+        }
+    }
     const std::string head = tool_tag_buf_.substr(0, hit);
-    const std::string rest = tool_tag_buf_.substr(hit + tool_open.size());
+    const std::string rest = tool_tag_buf_.substr(hit + matched_open.size());
     tool_tag_buf_.clear();
     if (!head.empty()) sink.on_content(head);
     if (sink.is_stopped()) return;
     sink.on_body_end();
     if (sink.is_stopped()) return;
     body_kind_ = BodyKind::tool;
-    sink.on_tool_begin(tool_framing);
+    sink.on_tool_begin(tool_framing, {}, alternate_tags);
     if (!rest.empty()) sink.on_tool_chunk(rest);
 }
 
@@ -268,7 +426,16 @@ void TagFramer::feed_token(int32_t token, const FrameSink& sink) {
                 probe_.emplace(ThinkToolProbe{std::move(decoded), tag_bytes, 1});
                 return;
             }
-            if (!decoded.empty()) feed(decoded, sink);
+            if (!decoded.empty()) {
+                if (body_kind_ == BodyKind::thinking) {
+                    route_thinking(decoded, sink, pending_think_decoder_tokens_ + 1);
+                    pending_think_decoder_tokens_ = 0;
+                } else {
+                    feed(decoded, sink);
+                }
+            } else if (body_kind_ == BodyKind::thinking) {
+                ++pending_think_decoder_tokens_;
+            }
             return;
         }
         if (body_kind_ == BodyKind::content && token == fmt.tool_close_id) return;
@@ -307,13 +474,23 @@ void TagFramer::feed_token(int32_t token, const FrameSink& sink) {
         sink.adjust_reasoning_tokens(1);
     }
     const std::string decoded = sink.detok_push(token);
-    if (!decoded.empty()) feed(decoded, sink);
+    if (!decoded.empty()) {
+        if (body_kind_ == BodyKind::thinking) {
+            route_thinking(decoded, sink, pending_think_decoder_tokens_ + 1);
+            pending_think_decoder_tokens_ = 0;
+        } else {
+            feed(decoded, sink);
+        }
+    } else if (body_kind_ == BodyKind::thinking) {
+        ++pending_think_decoder_tokens_;
+    }
 }
 
 void TagFramer::feed(std::string_view chunk, const FrameSink& sink) {
     if (chunk.empty()) return;
     if (body_kind_ == BodyKind::thinking) {
-        sink.on_reasoning(chunk);
+        route_thinking(chunk, sink, pending_think_decoder_tokens_);
+        pending_think_decoder_tokens_ = 0;
     } else if (body_kind_ == BodyKind::content) {
         route_content(chunk, sink);
     } else if (body_kind_ == BodyKind::tool) {

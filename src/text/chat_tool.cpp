@@ -402,7 +402,9 @@ void TagToolParser::reset() {
     param_key_.clear();
     scanned_bytes_ = 0;
     raw_json_str_.reset();
+    value_json_str_.reset();
     is_raw_json_ = false;
+    value_is_string_ = false;
     has_any_invoke_ = false;
     has_any_param_ = false;
     is_streaming_string_ = false;
@@ -414,6 +416,9 @@ void TagToolParser::reset() {
 }
 
 ToolParseResult TagToolParser::feed(std::string_view chunk, const ToolSink& sink) {
+    if (phase_ == Phase::value) {
+        for (const char ch : chunk) value_json_str_.feed(ch);
+    }
     buf_.append(chunk);
     while (true) {
         StepOutcome outcome = StepOutcome::need_more;
@@ -529,6 +534,7 @@ TagToolParser::StepOutcome TagToolParser::step_value(const ToolSink& sink) {
     }
     buf_.erase(0, end + (matched_tag == tag_spec_.param_close ? matched_tag.size() : 0));
     phase_ = Phase::invoke;
+    value_json_str_.reset();
     scanned_bytes_ = 0;
     return StepOutcome::continue_loop;
 }
@@ -613,8 +619,13 @@ TagToolParser::StepOutcome TagToolParser::step_invoke(const ToolSink& sink) {
             param_is_string_ = false;
         }
         param_key_ = std::string(parse::trim_ascii(header));
+        const Json* schema = param_schema(sink.tools(), active_fn_name_, param_key_);
+        value_is_string_ =
+            param_is_string_.value_or(schema != nullptr && is_string_schema(*schema));
         buf_.erase(0, close_pos + tag_spec_.param_name_close.size());
         phase_ = Phase::value;
+        value_json_str_.reset();
+        for (const char ch : buf_) value_json_str_.feed(ch);
         scanned_bytes_ = 0;
         is_streaming_string_ = false;
         has_checked_leading_nl_ = false;
@@ -715,6 +726,7 @@ void TagToolParser::emit_param(std::string_view value, const ToolSink& sink) {
     sink.append_args(*active_call_index_, args);
     has_any_param_ = true;
     param_is_string_.reset();
+    value_is_string_ = false;
 }
 
 bool TagToolParser::close_invoke(const ToolSink& sink) {

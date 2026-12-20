@@ -455,6 +455,7 @@ struct StreamDriver {
     }
 
     void on_tool_begin(ToolFraming framing, std::string_view fallback_name,
+                       bool alternate_tags,
                        std::vector<Delta>& out) {
         set_channel(OutputChannel::tool, out);
         const bool is_recipient = fmt->framing() == ChatFraming::recipient_header;
@@ -470,10 +471,14 @@ struct StreamDriver {
             case ToolFraming::inline_xml: {
                 const bool close_on_non_tag = is_recipient && close_tag.empty();
                 const std::string_view eff_open =
-                    fmt->framing() == ChatFraming::inline_tags ? fmt->tool_open_tag() : open_tag;
+                    alternate_tags ? fmt->dialect.alternate_tool_open
+                    : fmt->framing() == ChatFraming::inline_tags ? fmt->tool_open_tag() : open_tag;
                 const std::string_view eff_close =
-                    fmt->framing() == ChatFraming::inline_tags ? fmt->tool_close_tag() : close_tag;
-                tool_parser.emplace<TagToolParser>(fmt->dialect.tag_tools, eff_open, eff_close,
+                    alternate_tags ? fmt->dialect.alternate_tool_close
+                    : fmt->framing() == ChatFraming::inline_tags ? fmt->tool_close_tag() : close_tag;
+                const TagToolSpec& spec =
+                    alternate_tags ? fmt->dialect.alternate_tag_tools : fmt->dialect.tag_tools;
+                tool_parser.emplace<TagToolParser>(spec, eff_open, eff_close,
                                                    close_on_non_tag);
                 break;
             }
@@ -658,8 +663,9 @@ const nlohmann::ordered_json& ToolSink::tools() const noexcept { return driver->
 
 void FrameSink::on_reasoning(std::string_view chunk) const { driver->on_reasoning(chunk, *out); }
 void FrameSink::on_content(std::string_view chunk) const { driver->on_content(chunk, *out); }
-void FrameSink::on_tool_begin(ToolFraming framing, std::string_view fallback_name) const {
-    driver->on_tool_begin(framing, fallback_name, *out);
+void FrameSink::on_tool_begin(ToolFraming framing, std::string_view fallback_name,
+                              bool alternate_tags) const {
+    driver->on_tool_begin(framing, fallback_name, alternate_tags, *out);
 }
 void FrameSink::on_tool_chunk(std::string_view chunk) const {
     driver->feed_tool_chunk(chunk, *out);

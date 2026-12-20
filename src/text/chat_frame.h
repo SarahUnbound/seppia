@@ -16,6 +16,7 @@ namespace seppia::text::detail {
 inline constexpr std::size_t k_max_header_tokens = 1024;
 inline constexpr std::size_t k_max_recipient_header_bytes = 256;
 inline constexpr int k_max_think_tool_probe_tokens = 16;
+inline constexpr std::size_t k_max_alternate_think_tool_probe_bytes = 1024;
 
 struct StreamDriver;
 
@@ -25,7 +26,8 @@ struct FrameSink {
 
     void on_reasoning(std::string_view chunk) const;
     void on_content(std::string_view chunk) const;
-    void on_tool_begin(ToolFraming framing, std::string_view fallback_name = {}) const;
+    void on_tool_begin(ToolFraming framing, std::string_view fallback_name = {},
+                       bool alternate_tags = false) const;
     void on_tool_chunk(std::string_view chunk) const;
     void on_tool_end() const;
     void on_body_end() const;
@@ -85,14 +87,24 @@ class TagFramer {
         int probed_tokens = 0;
     };
 
+    struct ThinkTextChunk {
+        std::size_t bytes = 0;
+        int tokens = 0;
+    };
+
     void release_probe(const FrameSink& sink);
     void flush_tool_tag_buf(const FrameSink& sink);
+    void flush_think_tool_buf(const FrameSink& sink);
+    void trim_think_tool_prefix(std::size_t bytes);
     void close_body(const FrameSink& sink);
     void route_content(std::string_view chunk, const FrameSink& sink);
+    void route_thinking(std::string_view chunk, const FrameSink& sink, int token_count = 0);
 
     const FormatData* fmt_ = nullptr;
     BodyKind body_kind_ = BodyKind::content;
     std::string tool_tag_buf_;
+    std::vector<ThinkTextChunk> think_text_chunks_;
+    int pending_think_decoder_tokens_ = 0;
     std::optional<ThinkToolProbe> probe_;
 };
 

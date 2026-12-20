@@ -109,7 +109,9 @@ class TagToolParser {
     bool flush(const ToolSink& sink);
     void reset();
     bool in_json_string() const noexcept {
-        return phase_ == Phase::raw && is_raw_json_ && raw_json_str_.is_in_string;
+        return (phase_ == Phase::raw && is_raw_json_ && raw_json_str_.is_in_string) ||
+               (phase_ == Phase::value &&
+                (value_is_string_ || value_json_str_.is_in_string));
     }
 
   private:
@@ -136,7 +138,9 @@ class TagToolParser {
     std::string param_key_;
     std::size_t scanned_bytes_ = 0;
     JsonStringTracker raw_json_str_{};
+    JsonStringTracker value_json_str_{};
     bool is_raw_json_ = false;
+    bool value_is_string_ = false;
     bool has_any_invoke_ = false;
     bool has_any_param_ = false;
     bool is_streaming_string_ = false;

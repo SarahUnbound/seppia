@@ -865,6 +865,130 @@ void test_tool_call_inside_thinking(const ChatFormat& qwen) {
     }
 }
 
+void test_qwen_alternate_wrapper(const ChatFormat& qwen) {
+    const std::string call =
+        "<function_calls><invoke name=\"read\"><parameter name=\"filePath\">"
+        "/src/a.cpp</parameter></invoke></function_calls>";
+    {
+        StreamOptions opts;
+        opts.tools = qwen_tools();
+        const std::string literal = "see <function_calls> are literal";
+        StreamParser parser = qwen.parser(qwen_prefill(qwen, false), std::move(opts));
+        for (const int32_t id : literal_ids(qwen, literal)) (void)parser.feed(id);
+        (void)parser.finish();
+        SEPPIA_TEST_CHECK(parser.result().tool_calls.empty());
+        SEPPIA_TEST_EQ(parser.result().content, literal);
+    }
+    {
+        StreamOptions opts;
+        opts.tools = qwen_tools();
+        const std::string literal = "see <function_calls>" + std::string(2048, ' ') + "still literal";
+        StreamParser parser = qwen.parser(qwen_prefill(qwen, false), std::move(opts));
+        for (const int32_t id : literal_ids(qwen, literal)) (void)parser.feed(id);
+        (void)parser.finish();
+        SEPPIA_TEST_CHECK(parser.result().tool_calls.empty());
+        SEPPIA_TEST_EQ(parser.result().content, literal);
+    }
+    {
+        StreamOptions opts;
+        opts.tools = qwen_tools();
+        const QwenRun run = run_qwen(qwen, literal_ids(qwen, call), false, std::move(opts));
+        SEPPIA_TEST_EQ(run.result.content, "");
+        SEPPIA_TEST_EQ(run.result.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(run.result.tool_calls[0].name, "read");
+        SEPPIA_TEST_EQ(run.result.tool_calls[0].arguments, R"({"filePath":"/src/a.cpp"})");
+    }
+    {
+        StreamOptions opts;
+        opts.tools = qwen_tools();
+        const std::string embedded_control =
+            "<function_calls><invoke name=\"write\"><parameter name=\"path\">"
+            "/tmp/out.txt</parameter><parameter name=\"content\">before <tool_call> after"
+            "</parameter></invoke></function_calls>";
+        const QwenRun run =
+            run_qwen(qwen, special_ids(qwen, embedded_control + "<|im_end|>"), false,
+                     std::move(opts));
+        SEPPIA_TEST_EQ(run.result.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(run.result.tool_calls[0].name, "write");
+        SEPPIA_TEST_EQ(OJson::parse(run.result.tool_calls[0].arguments).at("content"),
+                       "before <tool_call> after");
+    }
+    {
+        StreamOptions opts;
+        opts.tools = qwen_tools();
+        const std::string object_call =
+            "<function_calls><invoke name=\"write\"><parameter name=\"env\">"
+            "{\"A\":\"<tool_call>\"}</parameter></invoke></function_calls>";
+        const QwenRun run =
+            run_qwen(qwen, special_ids(qwen, object_call + "<|im_end|>"), false,
+                     std::move(opts));
+        SEPPIA_TEST_EQ(run.result.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(run.result.tool_calls[0].name, "write");
+        SEPPIA_TEST_EQ(OJson::parse(run.result.tool_calls[0].arguments).at("env"),
+                       OJson::parse(R"({"A":"<tool_call>"})"));
+    }
+    {
+        StreamOptions opts;
+        opts.tools = qwen_tools();
+        StreamParser parser = qwen.parser(qwen_prefill(qwen, true), std::move(opts));
+        for (const int32_t id : literal_ids(qwen, "plan first\n" + call)) (void)parser.feed(id);
+        (void)parser.finish();
+        const Completion result = parser.result();
+        SEPPIA_TEST_EQ(result.reasoning_content, "plan first");
+        SEPPIA_TEST_EQ(result.content, "");
+        SEPPIA_TEST_EQ(result.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(result.tool_calls[0].name, "read");
+        SEPPIA_TEST_EQ(result.tool_calls[0].arguments, R"({"filePath":"/src/a.cpp"})");
+        StreamParser baseline = qwen.parser(qwen_prefill(qwen, true));
+        for (const int32_t id : literal_ids(qwen, "plan first\n")) (void)baseline.feed(id);
+        (void)baseline.finish();
+        SEPPIA_TEST_EQ(parser.reasoning_tokens(), baseline.reasoning_tokens());
+    }
+    {
+        StreamOptions opts;
+        opts.tools = qwen_tools();
+        StreamParser parser = qwen.parser(qwen_prefill(qwen, true), std::move(opts));
+        for (const int32_t id : literal_ids(qwen, "plan first\n<function_calls>\n" + call)) {
+            (void)parser.feed(id);
+        }
+        (void)parser.finish();
+        const Completion result = parser.result();
+        SEPPIA_TEST_EQ(result.reasoning_content, "plan first\n<function_calls>");
+        SEPPIA_TEST_EQ(result.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(result.tool_calls[0].name, "read");
+    }
+    {
+        StreamOptions opts;
+        opts.tools = qwen_tools();
+        StreamParser parser = qwen.parser(qwen_prefill(qwen, true), std::move(opts));
+        for (const int32_t id : literal_ids(qwen, "plan first\n<function_calls> are literal")) {
+            (void)parser.feed(id);
+        }
+        (void)parser.finish();
+        const Completion result = parser.result();
+        SEPPIA_TEST_CHECK(result.tool_calls.empty());
+        SEPPIA_TEST_EQ(result.reasoning_content,
+                       "plan first\n<function_calls> are literal");
+    }
+    {
+        StreamOptions opts;
+        opts.tools = OJson::parse(
+            R"([{"type":"function","function":{"name":"écho","parameters":{"type":"object","properties":{"value":{"type":"string"}}}}}])");
+        const std::string call =
+            "<function_calls><invoke name=\"écho\"><parameter name=\"value\">ok"
+            "</parameter></invoke></function_calls>";
+        StreamParser parser = qwen.parser(qwen_prefill(qwen, true), std::move(opts));
+        for (const int32_t id : literal_ids(qwen, "plan\n" + call)) (void)parser.feed(id);
+        (void)parser.finish();
+        SEPPIA_TEST_EQ(parser.result().tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(parser.result().tool_calls[0].name, "écho");
+        StreamParser baseline = qwen.parser(qwen_prefill(qwen, true));
+        for (const int32_t id : literal_ids(qwen, "plan\n")) (void)baseline.feed(id);
+        (void)baseline.finish();
+        SEPPIA_TEST_EQ(parser.reasoning_tokens(), baseline.reasoning_tokens());
+    }
+}
+
 void test_passthrough_inline_enable_thinking_and_effort_none() {
     static constexpr ChatDialect k_qwen35_like{
         .name = "qwen35-like",
@@ -953,6 +1077,7 @@ int main() {
         test_python_literal_param_coercion(qwen);
         test_channel_no_thinking_with_tools();
         test_tool_call_inside_thinking(qwen);
+        test_qwen_alternate_wrapper(qwen);
         test_turn_boundary_gen_prompt(qwen, fmt);
         test_custom_chat_dialect();
         test_passthrough_inline_enable_thinking_and_effort_none();
