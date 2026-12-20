@@ -753,6 +753,47 @@ void test_tool_string_does_not_swallow_turn_boundary() {
     SEPPIA_TEST_EQ(result.tool_calls[0].name, "write");
     SEPPIA_TEST_EQ(nlohmann::ordered_json::parse(result.tool_calls[0].arguments).at("content"),
                    "unfinished");
+
+    ChatDialect recipient_dialect = dialect;
+    recipient_dialect.name = "inline_xml_recipient_header";
+    recipient_dialect.framing = ChatFraming::recipient_header;
+    recipient_dialect.turn_open = "<|im_start|>";
+    recipient_dialect.turn_close = "<|im_end|>";
+    recipient_dialect.text_channel = "assistant";
+    recipient_dialect.message_sep = "<|im_sep|>";
+    recipient_dialect.recipient_prefix = "assistant to=";
+    const std::array<std::string_view, 4> recipient_specials = {
+        "<|im_start|>", "<|im_end|>", "<|im_sep|>", "<|halt|>",
+    };
+    const ChatFormat recipient_format = ChatFormat::from_parts(
+        Tokenizer::from_json(seppia::test::make_byte_tokenizer_json(recipient_specials)), "",
+        recipient_dialect);
+    const std::string recipient_stream =
+        "<|im_start|>assistant to=write<|im_sep|><function_calls>"
+        "<invoke name=\"write\"><parameter name=\"content\">unfinished<|im_end|>"
+        "<|im_start|>assistant to=assistant<|im_sep|>next<|im_end|><|halt|>";
+    StreamOptions recipient_options;
+    recipient_options.tools = nlohmann::ordered_json::array({
+        {{"type", "function"},
+         {"function",
+          {{"name", "write"},
+           {"parameters",
+            {{"type", "object"},
+             {"properties", {{"content", {{"type", "string"}}}}}}}}}},
+    });
+    StreamParser recipient_parser =
+        recipient_format.parser(recipient_format.no_thinking_prefill(), std::move(recipient_options));
+    for (const int32_t id : recipient_format.tokenizer().encode(recipient_stream, true)) {
+        (void)recipient_parser.feed(id);
+    }
+    (void)recipient_parser.finish();
+    const Completion recipient_result = recipient_parser.result();
+    SEPPIA_TEST_EQ(recipient_result.content, "next");
+    SEPPIA_TEST_EQ(recipient_result.tool_calls.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(recipient_result.tool_calls[0].name, "write");
+    SEPPIA_TEST_EQ(
+        nlohmann::ordered_json::parse(recipient_result.tool_calls[0].arguments).at("content"),
+        "unfinished");
 }
 
 void test_turn_boundary_gen_prompt(const ChatFormat& qwen, const ChatFormat& inkling) {

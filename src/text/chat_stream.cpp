@@ -360,7 +360,8 @@ struct StreamDriver {
         const bool is_turn_boundary = (fmt->turn_open_id >= 0 && token == fmt->turn_open_id) ||
                                       (fmt->turn_close_id >= 0 && token == fmt->turn_close_id);
         const bool framed_tag_tool = std::holds_alternative<TagToolParser>(tool_parser) &&
-                                     fmt->framing() == ChatFraming::structured_header;
+                                     (fmt->framing() == ChatFraming::structured_header ||
+                                      fmt->framing() == ChatFraming::recipient_header);
         if (is_turn_boundary &&
             (std::holds_alternative<JsonToolParser>(tool_parser) || framed_tag_tool)) {
             return false;

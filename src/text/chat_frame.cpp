@@ -62,8 +62,10 @@ AlternateTagCandidate probe_alternate_tag(std::string_view text, std::string_vie
     if (after.empty() || spec.invoke_open.starts_with(after)) {
         return {AlternateTagState::partial, offset};
     }
+    if (!after.starts_with(spec.invoke_open)) {
+        return {AlternateTagState::literal, offset};
+    }
     const bool invocation_complete =
-        after.starts_with(spec.invoke_open) &&
         after.find(spec.invoke_name_close, spec.invoke_open.size()) != std::string_view::npos;
     if (!invocation_complete &&
         text.find(wrapper, offset + wrapper.size()) != std::string_view::npos) {
