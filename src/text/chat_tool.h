@@ -113,8 +113,11 @@ class TagToolParser {
                (phase_ == Phase::value &&
                 (value_is_string_ || value_json_str_.is_in_string));
     }
+    bool in_parameter(std::string_view open_tag) const noexcept {
+        return phase_ == Phase::value && open_tag_ == open_tag;
+    }
     bool in_primary_parameter_string(std::string_view primary_open_tag) const noexcept {
-        return phase_ == Phase::value && open_tag_ == primary_open_tag &&
+        return in_parameter(primary_open_tag) &&
                (value_is_string_ || (value_kind_ == ValueKind::quoted && value_json_str_.is_in_string));
     }
 

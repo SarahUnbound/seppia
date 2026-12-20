@@ -371,6 +371,13 @@ struct StreamDriver {
         return parser->in_primary_parameter_string(primary_open);
     }
 
+    bool literal_primary_marker(int32_t token) const noexcept {
+        if (token < 0 || (token != fmt->tool_open_id && token != fmt->tool_close_id)) return false;
+        const auto alternate = fmt->dialect.alternate_tool_open;
+        const auto* tag = std::get_if<TagToolParser>(&tool_parser);
+        return !alternate.empty() && tag != nullptr && tag->in_parameter(alternate);
+    }
+
     bool is_turn_boundary(int32_t token) const noexcept {
         return token >= 0 && (token == fmt->turn_open_id || token == fmt->turn_close_id);
     }
@@ -676,7 +683,7 @@ struct StreamDriver {
             return;
         }
 
-        if (!structural && tool_in_json_string()) {
+        if (!structural && (tool_in_json_string() || literal_primary_marker(token))) {
             const std::string decoded = utf8.push(fmt->tokenizer.token_bytes_view(token));
             if (!decoded.empty()) {
                 feed_tool_chunk(decoded, out);

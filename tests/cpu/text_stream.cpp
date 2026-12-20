@@ -1112,20 +1112,25 @@ void test_qwen_alternate_wrapper(const ChatFormat& qwen) {
         SEPPIA_TEST_EQ(run.result.tool_calls[0].name, "read");
         SEPPIA_TEST_EQ(run.result.tool_calls[0].arguments, R"({"filePath":"/src/a.cpp"})");
     }
-    {
+    for (const bool mixed : {false, true}) {
         StreamOptions opts;
         opts.tools = qwen_tools();
+        if (mixed) {
+            opts.tools[2]["function"]["parameters"]["properties"]["content"]["type"] =
+                OJson::array({"string", "integer"});
+        }
         const std::string embedded_control =
             "<function_calls><invoke name=\"write\"><parameter name=\"path\">"
-            "/tmp/out.txt</parameter><parameter name=\"content\">before <tool_call> after"
+            "/tmp/out.txt</parameter><parameter name=\"content\">before <tool_call> after </tool_call>"
             "</parameter></invoke></function_calls>";
         const QwenRun run =
             run_qwen(qwen, special_ids(qwen, embedded_control + "<|im_end|>"), false,
                      std::move(opts));
         SEPPIA_TEST_EQ(run.result.tool_calls.size(), std::size_t{1});
         SEPPIA_TEST_EQ(run.result.tool_calls[0].name, "write");
+        SEPPIA_TEST_CHECK(run.result.content.empty());
         SEPPIA_TEST_EQ(OJson::parse(run.result.tool_calls[0].arguments).at("content"),
-                       "before <tool_call> after");
+                       "before <tool_call> after </tool_call>");
     }
     {
         StreamOptions opts;
