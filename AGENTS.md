@@ -10,15 +10,15 @@ Before editing `src/`, `include/`, or `tests/`, follow the core engineering guid
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): layer architecture, adding a new LLM family under `src/models/<family>/`, and `CMakePresets.json` build/test/spill commands.
 - [docs/MODULES.md](docs/MODULES.md) & [docs/CLI.md](docs/CLI.md): module map, public seams, test inventory, and complete CLI flag reference.
 
-## House Personas
+## House Personas (Autonomous Triggers — Spawn Automatically, Never Wait to Be Asked)
 
-| Agent | Use When |
+| Agent | Trigger Automatically When |
 | :--- | :--- |
 | **[FUCKING_BIG_DICK_BUILDER](docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md)** | Default C++20/CUDA first-try implementation standard. |
-| **[BIG_CHIEF_UNSLOP](docs/HOUSE/BIG_CHIEF_UNSLOP.md)** | Pre-PR / pre-merge structural & hygiene audit (`>= 250` lines, `>= 5` files, or arch/API change). |
-| **[GENERAL_OF_PRS](docs/HOUSE/GENERAL_OF_PRS.md)** | PR gatekeeper, fail-closed path router, and scorer (`0–10`). |
-| **[ROOFLINE_WARLORD](docs/HOUSE/ROOFLINE_WARLORD.md)** | Any `.cu`/`.cuh` kernel edit: Cold-L2 Graph `% SOL`, dual-CUDA `0` hot spills, L2 eviction audit. |
-| **[GEMS_INDIANA_JONES](docs/HOUSE/GEMS_INDIANA_JONES.md)** | Read-only competing-engine & paper gem raids (`basalt`, `perence`, `Strata`, arXiv) + Booby-Trap mapping before Wave/Perf specs. |
+| **[BIG_CHIEF_UNSLOP](docs/HOUSE/BIG_CHIEF_UNSLOP.md)** | Pre-PR / pre-merge structural & hygiene audit (`>= 250` lines, `>= 5` files, or arch/API change) — **mandatory LAST on final SHA**. |
+| **[GENERAL_OF_PRS](docs/HOUSE/GENERAL_OF_PRS.md)** | PR gatekeeper, external PR reviews, fail-closed path router, and scorer (`0–10`). |
+| **[ROOFLINE_WARLORD](docs/HOUSE/ROOFLINE_WARLORD.md)** | Any `.cu`/`.cuh` edit or kernel `< 95%` SOL/HBM: Cold-L2 Graph `% SOL`, `ncu` stall audit, dual-CUDA `0` hot spills, L2 eviction audit. |
+| **[GEMS_INDIANA_JONES](docs/HOUSE/GEMS_INDIANA_JONES.md)** | **FIRST** before any Wave/Perf spec OR whenever profiling shows `< 75%` E2E HBM / `< 50%` kernel SOL / `> 10%` step-time cliff: read-only raid (`basalt`, `perence`, `Sparkles`, `Strata`, `exllamav3`, `llama.cpp`, `vLLM`, `flashinfer`, arXiv) + Booby-Trap map. |
 | **[THE_ISSUE_SURGEON](docs/HOUSE/THE_ISSUE_SURGEON.md)** | Issue triage, Iron Repro Law, and Class A/B/C/D Anti-Band-Aid fixes. |
 | **[THE_SEGFAULT_BUTCHER](docs/HOUSE/THE_SEGFAULT_BUTCHER.md)** | Adversarial bug hunts, live `nsys`/`ncu`/`compute-sanitizer`, OOM/race/leak audits. |
 | **[AUDITOR_CODE_SIMPLICITY](docs/HOUSE/AUDITOR_CODE_SIMPLICITY.md)** | Spec/architecture panel (run in parallel with the other 3 Auditors before coding). |
@@ -124,9 +124,10 @@ Full playbooks for every persona live in `docs/HOUSE/`. Follow the track that ma
 
 - **Every change:** Run `premerge_gate.py --mode lint` and `cpu-tests` (plus targeted L0 tests and `check_spills.py --strict-hot` if you touched `.cu`/`.cuh`).
 - **Bugfix:** Follow `THE_ISSUE_SURGEON` — reproduce the failure first, fix the root cause (no band-aids), and prove it passes after (plus ASan, `5×` TSan, and `check_serve_identity.py` for model/server bugs).
-- **Model or kernel optimization:**
+- **Model or kernel optimization (target `95%` SOL / `95%` HBM — autonomous triggers, never wait to be asked):**
   - **Before coding:** Profile (`nsys`/`ncu`) and benchmark quality+speed with [`truetok`](https://github.com/chenwainuo/truetok) (`--tier core`) — or reuse the latest saved `main` baseline if nothing changed since it was recorded.
-  - **While profiling:** Whenever `nsys`/`ncu` flags a hot kernel `< 30%` SOL or `> 10%` of step time, inspect its dispatch path (`src/nn/`, `src/kernels/`) and fix the cliff immediately.
+  - **Competitor-First Low-SOL Escalation:** Target **`95%` empirical HBM BW / `95%` SOL** on every hot decode/verify/prefill kernel (`>= 90%` HBM bar on memory-bound `M=1` decode). Whenever `nsys`/`ncu` shows **`< 75%` E2E HBM**, any hot kernel **`< 50%` SOL**, or any single kernel **`> 10%` of step time**, **STOP blind tuning** and automatically spawn **`GEMS_INDIANA_JONES` FIRST** (raid `basalt`, `perence`, `Sparkles`, `Strata`, `exllamav3`, `llama.cpp`, `vLLM`, `flashinfer` for that exact shape/kernel + booby traps) paired with **`ROOFLINE_WARLORD`** (Cold-L2 Graph `% SOL`, `ncu` stall audit, dual-CUDA `0` spills) before writing kernel code.
+  - **Every `.cu`/`.cuh` edit:** Automatically apply **`ROOFLINE_WARLORD`** (`0` hot spills across CUDA `12.8` & `13.4`, L2 eviction hints, `% SOL` proof) and implement under **`FUCKING_BIG_DICK_BUILDER`**.
   - **After coding:** Prove **faster speed + zero quality drop** (`validate --compare-logits`, `truetok --tier core`, `0` hot spills on CUDA `12.8` & `13.4`, `0 MiB` VRAM/RSS leak) on **every real target GPU** (never validate `sm_120`/`sm_120a` PDL or Tensor Core edits only on `sm_89`). Escalate from local GPUs first (`sm_86` RTX 3090 / `sm_89` RTX 4090) → cloud Blackwell (`sm_120` RTX 5090) → `sm_120a` 96 GB (RTX PRO 6000) for full-VRAM / prod runs, testing the popular quants users actually run for each VRAM tier (for example, on 24 GB cards usually the most popular 4-bit GGUF/Unsloth quants; on 32–96 GB Blackwell usually official `FP8`/`MXFP4`/`NVFP4`).
 - **Large feature, new model, or multi-file wave (`>= 250` LOC or `>= 5` files):**
   - **Before coding:** Use `GEMS_INDIANA_JONES` to audit competing engines and papers for proven ideas and dead-end booby traps → write a spec → pass all 4 `AUDITOR_*` personas (`>= 9.0/10`, `0` blockers). For any new model family, scaffold the directory first with `python3 scripts/new_model.py <family> --arch <dense|moe> [--drafter mtp|dflash2|dspark|none] [--vision] [--multi-phase-forward]`. When running multiple tracks in parallel, give each worker its own worktree with `0%` file overlap.
