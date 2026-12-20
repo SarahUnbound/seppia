@@ -113,6 +113,9 @@ class TagToolParser {
                (phase_ == Phase::value &&
                 (value_is_string_ || value_json_str_.is_in_string));
     }
+    bool in_primary_parameter_string(std::string_view primary_open_tag) const noexcept {
+        return phase_ == Phase::value && open_tag_ == primary_open_tag && value_is_string_;
+    }
 
   private:
     enum class Phase : uint8_t { open, invoke, value, raw };

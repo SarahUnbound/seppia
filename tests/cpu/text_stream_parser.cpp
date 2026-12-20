@@ -946,6 +946,19 @@ void test_recipient_framer_torture_and_multiturn_isolation() {
         SEPPIA_TEST_EQ(ch.tool_calls[0].name, "write");
         SEPPIA_TEST_EQ(ch.content, "Recovered.");
 
+        const std::vector<TokenPiece> quoted_header = {
+            {true, "<|msg|>"}, {false, "write"}, {true, "<|tool|>"},
+            {false, R"({"name":"write","args":{"body":"before)"},
+            {true, "<|end|>"}, {true, "<|msg|>"}, {true, "<|text|>"},
+            {false, R"(\"after\""}})"}, {true, "<|end|>"}, {true, "<|eos|>"},
+        };
+        const Completion quoted =
+            assert_chunk_invariance_oracle(k_header_specials, d_hdr, quoted_header);
+        SEPPIA_TEST_CHECK(quoted.content.empty());
+        SEPPIA_TEST_EQ(quoted.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(OJson::parse(quoted.tool_calls[0].arguments).at("body"),
+                       "before<|end|><|msg|><|text|>\"after\"");
+
         const ChatDialect d_rec_json =
             make_recipient_dialect(ToolFraming::structured_channel, false, false);
         const std::vector<TokenPiece> unterminated_rec_json = {
@@ -959,6 +972,17 @@ void test_recipient_framer_torture_and_multiturn_isolation() {
         SEPPIA_TEST_EQ(cr.tool_calls.size(), std::size_t{1});
         SEPPIA_TEST_EQ(cr.tool_calls[0].name, "write");
         SEPPIA_TEST_EQ(cr.content, "Recovered.");
+
+        const std::vector<TokenPiece> quoted_recipient = {
+            {false, R"(to=tools<|message|>{"name":"write","args":{"body":"before)"},
+            {true, "<|eom|>"}, {false, R"(to=user<|message|>after"}})"}, {true, "<|eot|>"},
+        };
+        const Completion literal = assert_chunk_invariance_oracle(
+            k_recipient_specials_lit_sep, d_rec_json, quoted_recipient);
+        SEPPIA_TEST_CHECK(literal.content.empty());
+        SEPPIA_TEST_EQ(literal.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(OJson::parse(literal.tool_calls[0].arguments).at("body"),
+                       "before<|eom|>to=user<|message|>after");
 
         const ChatDialect d_rec_tok =
             make_recipient_dialect(ToolFraming::control_token_json, false, false);

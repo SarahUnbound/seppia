@@ -318,6 +318,12 @@ struct StreamDriver {
     Framer framer;
     ToolParser tool_parser{std::monostate{}};
     std::deque<std::string> pending_text;
+    struct BoundaryProbe {
+        static constexpr std::size_t k_xml_limit = 4096;
+        std::vector<int32_t> ids;
+        std::string invocation;
+        std::optional<JsonStringTracker> quoted;
+    } probe;
 
     std::string reasoning;
     std::string content;
@@ -355,18 +361,62 @@ struct StreamDriver {
             tool_parser);
     }
 
-    bool should_bypass_framing_for_json_string(int32_t token) const noexcept {
-        if (!tool_in_json_string()) return false;
-        const bool is_turn_boundary = (fmt->turn_open_id >= 0 && token == fmt->turn_open_id) ||
-                                      (fmt->turn_close_id >= 0 && token == fmt->turn_close_id);
-        const bool framed_tag_tool = std::holds_alternative<TagToolParser>(tool_parser) &&
-                                     (fmt->framing() == ChatFraming::structured_header ||
-                                      fmt->framing() == ChatFraming::recipient_header);
-        if (is_turn_boundary &&
-            (std::holds_alternative<JsonToolParser>(tool_parser) || framed_tag_tool)) {
-            return false;
+    bool tool_in_primary_xml_parameter_string() const noexcept {
+        const auto* parser = std::get_if<TagToolParser>(&tool_parser);
+        if (parser == nullptr) return false;
+        const std::string_view primary_open =
+            fmt->framing() == ChatFraming::inline_tags ? fmt->tool_open_tag() : fmt->dialect.tool_open;
+        return parser->in_primary_parameter_string(primary_open);
+    }
+
+    bool is_turn_boundary(int32_t token) const noexcept {
+        return token >= 0 && (token == fmt->turn_open_id || token == fmt->turn_close_id);
+    }
+
+    void resolve_boundary(bool structural, std::vector<Delta>& out) {
+        const auto held = std::move(probe.ids);
+        probe = {};
+        for (std::size_t i = 0; i < held.size() && !is_stopped(); ++i) {
+            if (structural && i != 0) route_token(held[i], out);
+            else feed_token_impl(held[i], out, structural);
         }
-        return true;
+    }
+
+    void finish_boundaries(std::vector<Delta>& out) {
+        while (!probe.ids.empty() && !is_stopped()) {
+            resolve_boundary(probe.quoted.has_value(), out);
+        }
+    }
+
+    void probe_json_boundary(int32_t token, std::vector<Delta>& out) {
+        probe.ids.push_back(token);
+        for (const char ch : fmt->tokenizer.token_bytes_view(token)) {
+            if (probe.quoted->is_in_string) {
+                probe.quoted->feed(ch);
+            } else if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+                resolve_boundary(ch != ',' && ch != '}' && ch != ']' && ch != ':', out);
+                return;
+            }
+        }
+    }
+
+    void probe_xml_boundary(int32_t token, std::vector<Delta>& out) {
+        probe.ids.push_back(token);
+        probe.invocation.append(fmt->tokenizer.token_bytes_view(token));
+        const auto& spec = fmt->dialect.tag_tools;
+        const std::string_view invocation = lstrip_unicode(probe.invocation);
+        if (invocation.starts_with(spec.invoke_open)) {
+            const auto name = invocation.substr(spec.invoke_open.size());
+            const auto close = name.find(spec.invoke_name_close);
+            const auto next_tag = name.find('<');
+            if (close != std::string_view::npos || next_tag != std::string_view::npos) {
+                return resolve_boundary(close != 0 && close < next_tag, out);
+            }
+        } else if (!spec.invoke_open.starts_with(invocation)) {
+            return resolve_boundary(false, out);
+        }
+        if (probe.invocation.size() >= BoundaryProbe::k_xml_limit ||
+            probe.ids.size() >= BoundaryProbe::k_xml_limit) resolve_boundary(false, out);
     }
 
     std::size_t framer_pending_bytes() const noexcept {
@@ -541,6 +591,43 @@ struct StreamDriver {
     void feed_token(int32_t token, std::vector<Delta>& out) {
         if (is_stopped()) return;
         ++num_tokens;
+        route_token(token, out);
+    }
+
+    void route_token(int32_t token, std::vector<Delta>& out) {
+        const bool stop = fmt->stop_ids.contains(token);
+        if (stop) {
+            finish_boundaries(out);
+            return feed_token_impl(token, out, true);
+        }
+        if (!probe.ids.empty()) {
+            if (probe.quoted) return probe_json_boundary(token, out);
+            if (!is_turn_boundary(token) && token != fmt->tool_open_id) {
+                return probe_xml_boundary(token, out);
+            }
+            resolve_boundary(false, out);
+            if (is_stopped()) return;
+        }
+        const bool framed = fmt->framing() != ChatFraming::inline_tags;
+        const bool turn = is_turn_boundary(token);
+        const bool channel = framed && (turn || fmt->content_kind.contains(token));
+        const bool opener = !framed && token == fmt->tool_open_id && token >= 0;
+        const bool xml = (channel || opener) && tool_in_primary_xml_parameter_string();
+        if (opener && xml) {
+            probe.ids.push_back(token);
+            return;
+        }
+        if (!xml && ((turn && std::holds_alternative<JsonToolParser>(tool_parser)) ||
+                     (channel && std::holds_alternative<TagToolParser>(tool_parser))) &&
+            tool_in_json_string()) {
+            probe.quoted.emplace().is_in_string = true;
+            return probe_json_boundary(token, out);
+        }
+        feed_token_impl(token, out, channel && xml);
+    }
+
+    void feed_token_impl(int32_t token, std::vector<Delta>& out, bool structural) {
+        if (is_stopped()) return;
         const FrameSink frame_sink{this, &out};
 
         if (auto* tag_framer = std::get_if<TagFramer>(&framer);
@@ -557,7 +644,7 @@ struct StreamDriver {
             return;
         }
 
-        if (should_bypass_framing_for_json_string(token)) {
+        if (!structural && tool_in_json_string()) {
             const std::string decoded = utf8.push(fmt->tokenizer.token_bytes_view(token));
             if (!decoded.empty()) {
                 feed_tool_chunk(decoded, out);
@@ -619,6 +706,7 @@ struct StreamDriver {
 
     void finish(std::vector<Delta>& out) {
         if (finish_reason.has_value()) return;
+        finish_boundaries(out);
         if (!(has_stop_token || stop_matcher.is_stopped() || is_stopped_by_tool_limit)) {
             flush_pipeline(out);
         } else {

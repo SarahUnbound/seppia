@@ -65,14 +65,14 @@ AlternateTagCandidate probe_alternate_tag(std::string_view text, std::string_vie
     if (!after.starts_with(spec.invoke_open)) {
         return {AlternateTagState::literal, offset};
     }
-    const bool invocation_complete =
-        after.find(spec.invoke_name_close, spec.invoke_open.size()) != std::string_view::npos;
-    if (!invocation_complete &&
-        text.find(wrapper, offset + wrapper.size()) != std::string_view::npos) {
+    const std::string_view name = after.substr(spec.invoke_open.size());
+    const std::size_t close = name.find(spec.invoke_name_close);
+    if (name.find('<') < close ||
+        (close != std::string_view::npos && lstrip_unicode(name.substr(0, close)).empty())) {
         return {AlternateTagState::literal, offset};
     }
-    return {invocation_complete ? AlternateTagState::invocation : AlternateTagState::partial,
-            offset};
+    return {close == std::string_view::npos ? AlternateTagState::partial
+                                            : AlternateTagState::invocation, offset};
 }
 
 }  // namespace

@@ -736,9 +736,10 @@ void test_tool_string_does_not_swallow_turn_boundary() {
          {"function",
           {{"name", "write"},
            {"parameters",
-            {{"type", "object"},
-             {"properties", {{"content", {{"type", "string"}}}}}}}}}},
+             {{"type", "object"},
+              {"properties", {{"content", {{"type", "string"}}}}}}}}}},
     });
+    const nlohmann::ordered_json tools = options.tools;
     const std::string stream =
         "<|bot|><|tools|><function_calls><invoke name=\"write\">"
         "<parameter name=\"content\">unfinished<|fin|>"
@@ -753,6 +754,44 @@ void test_tool_string_does_not_swallow_turn_boundary() {
     SEPPIA_TEST_EQ(result.tool_calls[0].name, "write");
     SEPPIA_TEST_EQ(nlohmann::ordered_json::parse(result.tool_calls[0].arguments).at("content"),
                    "unfinished");
+
+    StreamOptions channel_switch_options;
+    channel_switch_options.tools = tools;
+    StreamParser channel_switch = format.parser({}, std::move(channel_switch_options));
+    const std::vector<int32_t> channel_switch_ids = format.tokenizer().encode(
+        "<|bot|><|tools|><function_calls><invoke name=\"write\">"
+        "<parameter name=\"content\">unfinished<|say|>next<|fin|><|halt|>",
+        true);
+    for (const int32_t id : channel_switch_ids) (void)channel_switch.feed(id);
+    (void)channel_switch.finish();
+    SEPPIA_TEST_EQ(channel_switch.result().content, "next");
+    SEPPIA_TEST_EQ(channel_switch.result().tool_calls.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(
+        nlohmann::ordered_json::parse(channel_switch.result().tool_calls[0].arguments).at("content"),
+        "unfinished");
+
+    const std::string next_message(5000, 'x');
+    for (const bool complete : {false, true}) {
+        StreamOptions nested;
+        nested.tools = tools;
+        nested.tools[0]["function"]["parameters"]["properties"]["content"]["type"] = "object";
+        const std::string prefix =
+            "<|bot|><|tools|><function_calls><invoke name=\"write\">"
+            "<parameter name=\"content\">{\"text\":\"before<|say|>" + next_message;
+        const std::string suffix = complete ? "\"}</parameter></invoke></function_calls>" : "";
+        StreamParser object = format.parser({}, std::move(nested));
+        for (const auto id : special_ids(format, prefix + suffix + "<|fin|><|halt|>")) {
+            (void)object.feed(id);
+        }
+        (void)object.finish();
+        const Completion parsed = object.result();
+        SEPPIA_TEST_EQ(parsed.content, (complete ? "" : next_message));
+        SEPPIA_TEST_EQ(parsed.tool_calls.size(), std::size_t{1});
+        if (complete) {
+            SEPPIA_TEST_EQ(OJson::parse(parsed.tool_calls[0].arguments).at("content").at("text"),
+                           "before<|say|>" + next_message);
+        }
+    }
 
     ChatDialect recipient_dialect = dialect;
     recipient_dialect.name = "inline_xml_recipient_header";
@@ -958,14 +997,39 @@ void test_tool_call_inside_thinking(const ChatFormat& qwen) {
     }
 }
 
+void test_primary_tool_recovery_from_unfinished_string(const ChatFormat& qwen) {
+    StreamOptions options;
+    options.tools = qwen_tools();
+    const std::vector<int32_t> ids =
+        special_ids(qwen,
+                    "<tool_call>\n<function=read>\n<parameter=filePath>\n/a"
+                    "<tool_call>\n<tool_call>\n<function=bash>\n<parameter=command>\npwd\n"
+                    "</parameter>\n</function>\n</tool_call><|im_end|>");
+    StreamParser parser = qwen.parser(qwen_prefill(qwen, false), std::move(options));
+    int accepted = 0;
+    for (const int32_t id : ids) {
+        (void)parser.feed(id);
+        ++accepted;
+        SEPPIA_TEST_EQ(parser.num_tokens(), accepted);
+    }
+    (void)parser.finish();
+    const Completion& result = parser.result();
+    SEPPIA_TEST_EQ(result.tool_calls.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(result.tool_calls[0].name, "read");
+    SEPPIA_TEST_EQ(result.tool_calls[0].arguments, R"({"filePath":"/a<tool_call>"})");
+    SEPPIA_TEST_EQ(result.tool_calls[1].name, "bash");
+    SEPPIA_TEST_EQ(result.tool_calls[1].arguments, R"({"command":"pwd"})");
+}
+
 void test_qwen_alternate_wrapper(const ChatFormat& qwen) {
     const std::string call =
         "<function_calls><invoke name=\"read\"><parameter name=\"filePath\">"
         "/src/a.cpp</parameter></invoke></function_calls>";
-    {
+    for (const char* literal : {"see <function_calls> are literal",
+                                "<function_calls><invoke name=\"\">note</invoke></function_calls>",
+                                "<function_calls><invoke name=\"  \">note</invoke></function_calls>"}) {
         StreamOptions opts;
         opts.tools = qwen_tools();
-        const std::string literal = "see <function_calls> are literal";
         StreamParser parser = qwen.parser(qwen_prefill(qwen, false), std::move(opts));
         for (const int32_t id : literal_ids(qwen, literal)) (void)parser.feed(id);
         (void)parser.finish();
@@ -981,6 +1045,38 @@ void test_qwen_alternate_wrapper(const ChatFormat& qwen) {
         (void)parser.finish();
         SEPPIA_TEST_CHECK(parser.result().tool_calls.empty());
         SEPPIA_TEST_EQ(parser.result().content, literal);
+    }
+    {
+        StreamOptions opts;
+        opts.tools = qwen_tools();
+        const std::string incomplete_then_primary =
+            "<function_calls><invoke name=\"unfinished\n"
+            "<tool_call>\n<function=read>\n<parameter=filePath>\n/src/a.cpp\n"
+            "</parameter>\n</function>\n</tool_call>";
+        StreamParser parser = qwen.parser(qwen_prefill(qwen, false), std::move(opts));
+        for (const int32_t id : literal_ids(qwen, incomplete_then_primary)) {
+            (void)parser.feed(id);
+        }
+        (void)parser.finish();
+        SEPPIA_TEST_EQ(parser.result().content, "<function_calls><invoke name=\"unfinished");
+        SEPPIA_TEST_EQ(parser.result().tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(parser.result().tool_calls[0].name, "read");
+        SEPPIA_TEST_EQ(parser.result().tool_calls[0].arguments, R"({"filePath":"/src/a.cpp"})");
+    }
+    {
+        StreamOptions opts;
+        opts.tools = qwen_tools();
+        const std::string malformed_then_valid =
+            "<function_calls>" + std::string(128, ' ') +
+            "<invoke name=\"unfinished\n"
+            "<function_calls><invoke name=\"read\"><parameter name=\"filePath\">"
+            "/src/a.cpp</parameter></invoke></function_calls><|im_end|>";
+        StreamParser parser = qwen.parser(qwen_prefill(qwen, false), std::move(opts));
+        for (const int32_t id : special_ids(qwen, malformed_then_valid)) (void)parser.feed(id);
+        (void)parser.finish();
+        SEPPIA_TEST_CHECK(parser.result().content.starts_with("<function_calls>"));
+        SEPPIA_TEST_EQ(parser.result().tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(parser.result().tool_calls[0].name, "read");
     }
     {
         StreamOptions opts;
@@ -1242,6 +1338,7 @@ int main() {
         test_python_literal_param_coercion(qwen);
         test_channel_no_thinking_with_tools();
         test_tool_call_inside_thinking(qwen);
+        test_primary_tool_recovery_from_unfinished_string(qwen);
         test_qwen_alternate_wrapper(qwen);
         test_turn_boundary_gen_prompt(qwen, fmt);
         test_custom_chat_dialect();
