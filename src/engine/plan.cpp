@@ -271,10 +271,13 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
     }
 
     int ckpt_slots = base_ckpt_slots;
+    const std::size_t kv_growth_reserve =
+        in.kv_grow ? vram::sat_sub(target_kv_bytes, kv_budget) : std::size_t{0};
+    const std::size_t extra_ckpt_rem = vram::sat_sub(rem_vram, kv_growth_reserve);
     if (fitted_slots > 1 && has_ckpt_caps && ckpt_slots < sp.checkpoint_slots &&
-        rem_vram >= sp.checkpoint_bytes) {
+        extra_ckpt_rem >= sp.checkpoint_bytes) {
         const int extra_cap = sp.checkpoint_slots - ckpt_slots;
-        const std::size_t extra_budget = std::max(sp.checkpoint_bytes, rem_vram / 2);
+        const std::size_t extra_budget = std::max(sp.checkpoint_bytes, extra_ckpt_rem / 2);
         const int extra_ckpts =
             std::min(extra_cap, static_cast<int>(extra_budget / sp.checkpoint_bytes));
         ckpt_slots += extra_ckpts;

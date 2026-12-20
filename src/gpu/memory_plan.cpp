@@ -1329,7 +1329,6 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
             return plan;
         }
     } else {
-        plan.kv_initial_mapped_pages = plan.kv_floor_pages;
         if (is_fixed_ctx) {
             plan.fitted_ctx_tokens = target_ctx_tokens;
             plan.kv_reserved_pages = static_cast<int>(ceil_div_size(
@@ -1356,6 +1355,18 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
             plan.kv_reserved_pages = static_cast<int>(ceil_div_size(
                 static_cast<std::size_t>(plan.fitted_ctx_tokens), static_cast<std::size_t>(kvf.page_tokens)));
         }
+        int init_pages = std::min(plan.kv_floor_pages, plan.kv_reserved_pages);
+        const std::size_t steady_budget =
+            any_layer_spilled ? (primary_kv_avail_now / 8u) : (primary_kv_avail_now / 4u);
+        constexpr int k_kv_grow_steady_tokens = 8192;
+        const int want_pages = std::min(
+            plan.kv_reserved_pages,
+            static_cast<int>(ceil_div_size(static_cast<std::size_t>(k_kv_grow_steady_tokens),
+                                           static_cast<std::size_t>(kvf.page_tokens))));
+        if (want_pages > init_pages && kv_bytes_for_pages(kvf, want_pages) <= steady_budget) {
+            init_pages = want_pages;
+        }
+        plan.kv_initial_mapped_pages = std::max(1, init_pages);
     }
 
     const std::size_t kv_reserved_bytes = kv_bytes_for_pages(kvf, plan.kv_reserved_pages);
