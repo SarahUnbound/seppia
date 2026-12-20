@@ -232,56 +232,39 @@ void TagFramer::flush_tool_tag_buf(const FrameSink& sink) {
 }
 
 void TagFramer::flush_think_tool_buf(const FrameSink& sink) {
-    if (tool_tag_buf_.empty()) {
-        think_text_chunks_.clear();
-        return;
-    }
-    const std::string held = std::move(tool_tag_buf_);
-    tool_tag_buf_.clear();
-    think_text_chunks_.clear();
+    if (think_tool_buf_.text.empty()) return;
+    const std::string held = std::move(think_tool_buf_.text);
+    think_tool_buf_.clear();
     sink.on_reasoning(held);
-}
-
-void TagFramer::trim_think_tool_prefix(std::size_t bytes) {
-    while (bytes > 0 && !think_text_chunks_.empty()) {
-        ThinkTextChunk& chunk = think_text_chunks_.front();
-        if (bytes >= chunk.bytes) {
-            bytes -= chunk.bytes;
-            think_text_chunks_.erase(think_text_chunks_.begin());
-            continue;
-        }
-        chunk.bytes -= bytes;
-        chunk.tokens = 0;
-        bytes = 0;
-    }
 }
 
 void TagFramer::emit_thinking_prefix(std::size_t bytes, const FrameSink& sink) {
     if (bytes == 0) return;
-    const std::string head = tool_tag_buf_.substr(0, bytes);
-    tool_tag_buf_.erase(0, bytes);
-    trim_think_tool_prefix(bytes);
+    const std::string head = think_tool_buf_.text.substr(0, bytes);
+    think_tool_buf_.text.erase(0, bytes);
+    think_tool_buf_.trim_prefix(bytes);
     sink.on_reasoning(head);
 }
 
 bool TagFramer::handle_thinking_candidate(const AlternateTagCandidate& candidate,
                                           const FrameSink& sink, std::string_view wrapper) {
     if (candidate.state == AlternateTagState::partial) {
-        if (tool_tag_buf_.size() > k_max_alternate_think_tool_probe_bytes) {
+        if (think_tool_buf_.text.size() > k_max_alternate_think_tool_probe_bytes) {
             flush_think_tool_buf(sink);
         }
         return true;
     }
     if (candidate.state != AlternateTagState::literal) return false;
 
-    const std::size_t next_wrapper = tool_tag_buf_.find(wrapper, wrapper.size());
+    const std::size_t next_wrapper = think_tool_buf_.text.find(wrapper, wrapper.size());
     if (next_wrapper != std::string::npos) {
         emit_thinking_prefix(next_wrapper, sink);
         route_thinking({}, sink);
         return true;
     }
-    const std::size_t safe = tool_tag_buf_.size() - partial_tag_suffix(tool_tag_buf_, wrapper);
-    if (safe < tool_tag_buf_.size()) {
+    const std::size_t safe = think_tool_buf_.text.size() -
+                             partial_tag_suffix(think_tool_buf_.text, wrapper);
+    if (safe < think_tool_buf_.text.size()) {
         emit_thinking_prefix(safe, sink);
         return true;
     }
@@ -290,11 +273,9 @@ bool TagFramer::handle_thinking_candidate(const AlternateTagCandidate& candidate
 }
 
 void TagFramer::begin_thinking_tool(const FrameSink& sink) {
-    const std::string body = std::move(tool_tag_buf_);
-    tool_tag_buf_.clear();
-    int probe_tokens = 0;
-    for (const ThinkTextChunk& held : think_text_chunks_) probe_tokens += held.tokens;
-    think_text_chunks_.clear();
+    const std::string body = std::move(think_tool_buf_.text);
+    const int probe_tokens = think_tool_buf_.token_count();
+    think_tool_buf_.clear();
     if (probe_tokens != 0) sink.adjust_reasoning_tokens(-probe_tokens);
     sink.on_body_end();
     if (sink.is_stopped()) return;
@@ -312,17 +293,17 @@ void TagFramer::route_thinking(std::string_view chunk, const FrameSink& sink, in
         return;
     }
 
-    tool_tag_buf_.append(chunk);
-    if (!chunk.empty()) think_text_chunks_.push_back(ThinkTextChunk{chunk.size(), token_count});
+    think_tool_buf_.append(chunk, token_count);
     const AlternateTagCandidate candidate =
-        probe_alternate_tag(tool_tag_buf_, wrapper, spec.invoke_open);
+        probe_alternate_tag(think_tool_buf_.text, wrapper, spec.invoke_open);
     if (candidate.state == AlternateTagState::absent ||
         (candidate.state == AlternateTagState::partial &&
          candidate.offset == std::string_view::npos)) {
         const std::size_t safe =
-            tool_tag_buf_.size() - partial_tag_suffix(tool_tag_buf_, wrapper);
+            think_tool_buf_.text.size() -
+            partial_tag_suffix(think_tool_buf_.text, wrapper);
         emit_thinking_prefix(safe, sink);
-        if (tool_tag_buf_.size() > k_max_alternate_think_tool_probe_bytes) {
+        if (think_tool_buf_.text.size() > k_max_alternate_think_tool_probe_bytes) {
             flush_think_tool_buf(sink);
         }
         return;

@@ -83,7 +83,9 @@ class TagFramer {
     void feed(std::string_view chunk, const FrameSink& sink);
     void flush(const FrameSink& sink);
     void on_tool_closed();
-    std::size_t pending_bytes() const noexcept { return tool_tag_buf_.size(); }
+    std::size_t pending_bytes() const noexcept {
+        return tool_tag_buf_.size() + think_tool_buf_.text.size();
+    }
 
   private:
     enum class BodyKind : uint8_t { thinking, content, tool };
@@ -94,15 +96,49 @@ class TagFramer {
         int probed_tokens = 0;
     };
 
-    struct ThinkTextChunk {
-        std::size_t bytes = 0;
-        int tokens = 0;
+    struct ThinkToolBuffer {
+        struct Chunk {
+            std::size_t bytes = 0;
+            int tokens = 0;
+        };
+
+        void append(std::string_view chunk, int token_count) {
+            text.append(chunk);
+            if (!chunk.empty()) chunks.push_back(Chunk{chunk.size(), token_count});
+        }
+
+        void trim_prefix(std::size_t bytes) {
+            while (bytes > 0 && !chunks.empty()) {
+                Chunk& chunk = chunks.front();
+                if (bytes >= chunk.bytes) {
+                    bytes -= chunk.bytes;
+                    chunks.erase(chunks.begin());
+                    continue;
+                }
+                chunk.bytes -= bytes;
+                chunk.tokens = 0;
+                bytes = 0;
+            }
+        }
+
+        int token_count() const noexcept {
+            int count = 0;
+            for (const Chunk& chunk : chunks) count += chunk.tokens;
+            return count;
+        }
+
+        void clear() {
+            text.clear();
+            chunks.clear();
+        }
+
+        std::string text;
+        std::vector<Chunk> chunks;
     };
 
     void release_probe(const FrameSink& sink);
     void flush_tool_tag_buf(const FrameSink& sink);
     void flush_think_tool_buf(const FrameSink& sink);
-    void trim_think_tool_prefix(std::size_t bytes);
     void emit_thinking_prefix(std::size_t bytes, const FrameSink& sink);
     bool handle_thinking_candidate(const AlternateTagCandidate& candidate, const FrameSink& sink,
                                    std::string_view wrapper);
@@ -118,7 +154,7 @@ class TagFramer {
     const FormatData* fmt_ = nullptr;
     BodyKind body_kind_ = BodyKind::content;
     std::string tool_tag_buf_;
-    std::vector<ThinkTextChunk> think_text_chunks_;
+    ThinkToolBuffer think_tool_buf_;
     int pending_think_decoder_tokens_ = 0;
     std::optional<ThinkToolProbe> probe_;
 };
