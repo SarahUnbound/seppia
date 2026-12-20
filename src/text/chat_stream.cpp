@@ -357,11 +357,13 @@ struct StreamDriver {
 
     bool should_bypass_framing_for_json_string(int32_t token) const noexcept {
         if (!tool_in_json_string()) return false;
-        if (std::holds_alternative<JsonToolParser>(tool_parser)) {
-            if ((fmt->turn_open_id >= 0 && token == fmt->turn_open_id) ||
-                (fmt->turn_close_id >= 0 && token == fmt->turn_close_id)) {
-                return false;
-            }
+        const bool is_turn_boundary = (fmt->turn_open_id >= 0 && token == fmt->turn_open_id) ||
+                                      (fmt->turn_close_id >= 0 && token == fmt->turn_close_id);
+        const bool framed_tag_tool = std::holds_alternative<TagToolParser>(tool_parser) &&
+                                     fmt->framing() == ChatFraming::structured_header;
+        if (is_turn_boundary &&
+            (std::holds_alternative<JsonToolParser>(tool_parser) || framed_tag_tool)) {
+            return false;
         }
         return true;
     }

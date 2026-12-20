@@ -703,6 +703,58 @@ void test_custom_chat_dialect() {
     SEPPIA_TEST_EQ(*c.finish_reason, std::string("stop"));
 }
 
+void test_tool_string_does_not_swallow_turn_boundary() {
+    static constexpr ChatDialect dialect{
+        .name = "inline_xml_structured_header",
+        .framing = ChatFraming::structured_header,
+        .probe_token = "<|bot|>",
+        .turn_open = "<|bot|>",
+        .turn_close = "<|fin|>",
+        .text_channel = "<|say|>",
+        .tool_json_channel = "<|tools|>",
+        .tool_open = "<function_calls>",
+        .tool_close = "</function_calls>",
+        .required_stops = {"<|halt|>"},
+        .tag_tools = {
+            .invoke_open = "<invoke name=\"",
+            .invoke_name_close = "\">",
+            .invoke_close = "</invoke>",
+            .param_open = "<parameter name=\"",
+            .param_name_close = "\">",
+            .param_close = "</parameter>",
+        },
+        .tool_framing = ToolFraming::inline_xml,
+    };
+    const std::array<std::string_view, 5> specials = {
+        "<|bot|>", "<|fin|>", "<|say|>", "<|tools|>", "<|halt|>",
+    };
+    const ChatFormat format = ChatFormat::from_parts(
+        Tokenizer::from_json(seppia::test::make_byte_tokenizer_json(specials)), "", dialect);
+    StreamOptions options;
+    options.tools = nlohmann::ordered_json::array({
+        {{"type", "function"},
+         {"function",
+          {{"name", "write"},
+           {"parameters",
+            {{"type", "object"},
+             {"properties", {{"content", {{"type", "string"}}}}}}}}}},
+    });
+    const std::string stream =
+        "<|bot|><|tools|><function_calls><invoke name=\"write\">"
+        "<parameter name=\"content\">unfinished<|fin|>"
+        "<|bot|><|say|>next<|fin|><|halt|>";
+    const std::vector<int32_t> ids = format.tokenizer().encode(stream, true);
+    StreamParser parser = format.parser({}, std::move(options));
+    for (const int32_t id : ids) (void)parser.feed(id);
+    (void)parser.finish();
+    const Completion result = parser.result();
+    SEPPIA_TEST_EQ(result.content, "next");
+    SEPPIA_TEST_EQ(result.tool_calls.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(result.tool_calls[0].name, "write");
+    SEPPIA_TEST_EQ(nlohmann::ordered_json::parse(result.tool_calls[0].arguments).at("content"),
+                   "unfinished");
+}
+
 void test_turn_boundary_gen_prompt(const ChatFormat& qwen, const ChatFormat& inkling) {
     const nlohmann::ordered_json msgs_a = nlohmann::ordered_json::array({
         {{"role", "user"}, {"content", "Summarize notes.txt"}},
@@ -1024,6 +1076,26 @@ void test_qwen_alternate_wrapper(const ChatFormat& qwen) {
     }
     {
         StreamOptions opts;
+        opts.tools = qwen_tools();
+        const std::string incomplete = "<function_calls><invoke name=\"read";
+        StreamParser parser = qwen.parser(qwen_prefill(qwen, false), std::move(opts));
+        for (const int32_t id : literal_ids(qwen, incomplete)) (void)parser.feed(id);
+        (void)parser.finish();
+        SEPPIA_TEST_CHECK(parser.result().tool_calls.empty());
+        SEPPIA_TEST_EQ(parser.result().content, incomplete);
+    }
+    {
+        StreamOptions opts;
+        opts.tools = qwen_tools();
+        const std::string incomplete = "plan\n<function_calls><invoke name=\"read";
+        StreamParser parser = qwen.parser(qwen_prefill(qwen, true), std::move(opts));
+        for (const int32_t id : literal_ids(qwen, incomplete)) (void)parser.feed(id);
+        (void)parser.finish();
+        SEPPIA_TEST_CHECK(parser.result().tool_calls.empty());
+        SEPPIA_TEST_EQ(parser.result().reasoning_content, incomplete);
+    }
+    {
+        StreamOptions opts;
         opts.tools = OJson::parse(
             R"([{"type":"function","function":{"name":"écho","parameters":{"type":"object","properties":{"value":{"type":"string"}}}}}])");
         const std::string call =
@@ -1132,6 +1204,7 @@ int main() {
         test_qwen_alternate_wrapper(qwen);
         test_turn_boundary_gen_prompt(qwen, fmt);
         test_custom_chat_dialect();
+        test_tool_string_does_not_swallow_turn_boundary();
         test_passthrough_inline_enable_thinking_and_effort_none();
     });
 }

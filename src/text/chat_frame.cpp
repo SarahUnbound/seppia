@@ -50,7 +50,7 @@ bool is_ascii_whitespace(char ch) noexcept {
 }
 
 AlternateTagCandidate probe_alternate_tag(std::string_view text, std::string_view wrapper,
-                                          std::string_view invoke_open) {
+                                          const TagToolSpec& spec) {
     if (wrapper.empty()) return {};
     const std::size_t offset = text.find(wrapper);
     if (offset == std::string_view::npos) {
@@ -59,11 +59,17 @@ AlternateTagCandidate probe_alternate_tag(std::string_view text, std::string_vie
     }
     const std::size_t end = offset + wrapper.size();
     const std::string_view after = lstrip_unicode(text.substr(end));
-    if (after.empty() || invoke_open.starts_with(after)) {
+    if (after.empty() || spec.invoke_open.starts_with(after)) {
         return {AlternateTagState::partial, offset};
     }
-    return {after.starts_with(invoke_open) ? AlternateTagState::invocation
-                                           : AlternateTagState::literal,
+    const bool invocation_complete =
+        after.starts_with(spec.invoke_open) &&
+        after.find(spec.invoke_name_close, spec.invoke_open.size()) != std::string_view::npos;
+    if (!invocation_complete &&
+        text.find(wrapper, offset + wrapper.size()) != std::string_view::npos) {
+        return {AlternateTagState::literal, offset};
+    }
+    return {invocation_complete ? AlternateTagState::invocation : AlternateTagState::partial,
             offset};
 }
 
@@ -295,7 +301,7 @@ void TagFramer::route_thinking(std::string_view chunk, const FrameSink& sink, in
 
     think_tool_buf_.append(chunk, token_count);
     const AlternateTagCandidate candidate =
-        probe_alternate_tag(think_tool_buf_.text, wrapper, spec.invoke_open);
+        probe_alternate_tag(think_tool_buf_.text, wrapper, spec);
     if (candidate.state == AlternateTagState::absent ||
         (candidate.state == AlternateTagState::partial &&
          candidate.offset == std::string_view::npos)) {
@@ -355,8 +361,7 @@ void TagFramer::route_content(std::string_view chunk, const FrameSink& sink) {
     const std::size_t primary_hit =
         tool_open.empty() ? std::string::npos : tool_tag_buf_.find(tool_open);
     const AlternateTagCandidate alternate_candidate =
-        probe_alternate_tag(tool_tag_buf_, alternate_open,
-                            fmt.dialect.alternate_tag_tools.invoke_open);
+        probe_alternate_tag(tool_tag_buf_, alternate_open, fmt.dialect.alternate_tag_tools);
     const std::size_t alternate_hit = alternate_candidate.offset;
     const std::size_t hit = std::min(primary_hit, alternate_hit);
     if (hit == std::string::npos) {
