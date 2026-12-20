@@ -290,10 +290,12 @@ void test_split_gguf_metadata_and_override() {
         write_bytes(ple, build_gguf_shard_bytes("t_ple", {3.0f}, false));
         const std::array<fs::path, 1> extras = {ple};
 
-        const checkpoint::Bundle b(s1, extras, {.allow_override = true});
-        SEPPIA_TEST_EQ(b.size(), std::size_t{3});
-        SEPPIA_TEST_NEAR(b.read_f32("t2")[0], 2.0f, 1e-6);
-        SEPPIA_TEST_NEAR(b.read_f32("t_ple")[0], 3.0f, 1e-6);
+        {
+            const checkpoint::Bundle b(s1, extras, {.allow_override = true});
+            SEPPIA_TEST_EQ(b.size(), std::size_t{3});
+            SEPPIA_TEST_NEAR(b.read_f32("t2")[0], 2.0f, 1e-6);
+            SEPPIA_TEST_NEAR(b.read_f32("t_ple")[0], 3.0f, 1e-6);
+        }
 
         write_bytes(s2, build_gguf_shard_bytes("t2", {2.0f}, false, 1, 4, std::nullopt));
         SEPPIA_TEST_THROWS((void)checkpoint::Bundle(s1, extras, {.allow_override = true}),
